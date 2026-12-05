@@ -1,0 +1,53 @@
+idf_component_register(
+    SRCS
+        "app_main.c"
+        "app.c"
+        "debug_shell.c"
+        "usb_otg.c"
+        "display.c"
+        "ui_lvgl.c"
+        "sd_card.c"
+        "net_task.c"
+        "input.c"
+        "config_store.c"
+        "wifi_manager.c"
+        "portal.c"
+        "http_util.c"
+        "netease_crypto.c"
+        "netease.c"
+        "audio_player.c"
+        "lyrics.c"
+        "local_media.c"
+        "download.c"
+        "cover_cache.c"
+        "fonts/lv_font_common_16.c"
+        "fonts/lv_font_ext_16.c"
+        "assets/music_icon.c"
+        "ime.c"
+        "netease_login.c"
+        "web_server.c"
+    INCLUDE_DIRS "."
+    REQUIRES
+        nvs_flash
+        esp_wifi
+        esp_event
+        esp_netif
+        esp_http_client
+        esp_http_server
+        esp_timer
+        esp_driver_i2s
+        esp_driver_spi
+        esp_driver_ledc
+        esp_driver_usb_serial_jtag
+        esp_lcd
+        esp_lvgl_port
+        lvgl
+        espressif__esp_tinyusb
+        sdmmc
+        fatfs
+        mbedtls
+        esp-tls
+        cjson
+        qrcodegen
+    EMBED_TXTFILES "cookie.txt" "music_chain.pem"
+)
