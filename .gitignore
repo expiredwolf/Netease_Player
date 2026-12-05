@@ -4,6 +4,10 @@
 /sdkconfig.old
 /sdkconfig.pre_lvgl
 /main/cookie.txt
+*.cookie
+*_cookie.txt
+.env
+*.token
 /sd_card/Music/Netease_Download/
 __pycache__/
 *.py[cod]

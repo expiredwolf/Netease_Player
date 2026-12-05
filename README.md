@@ -27,7 +27,7 @@ Wiring tables, power and grounding notes, audio-output options and operating ins
 
 基于 **ESP32-S3-N16R8 + PCM5102A + 1.54" 240×240 ST7789 + SD 卡 + 五向开关** 的高保真有线网络播放器。
 
-工程目录：`C:\Users\ExpiredWolf\VS_Code_Project\Netease_Player`
+工程目录：`<项目目录>`（例如 `%USERPROFILE%\Documents\Netease_Player`）
 
 - 已按 ESP-IDF **v6.1-beta1** 编译通过并烧录到 **COM6**
 - 已用 `Netease_url` 项目中的 Cookie 验证账号、歌单、收藏、每日推荐、搜索、无损 FLAC / MP3 播放
@@ -196,11 +196,11 @@ PCM5102A 输出的是 **line level**：
 
 ## 5. 编译与烧录
 
-环境：ESP-IDF v6.1-beta1（本机 `C:\esp\v6.1-beta1\esp-idf`），目标 `esp32s3`。
+环境：ESP-IDF v6.1-beta1，目标 `esp32s3`。
 
 ```powershell
-C:\esp\v6.1-beta1\esp-idf\export.ps1
-cd C:\Users\ExpiredWolf\VS_Code_Project\Netease_Player
+<ESP-IDF>\export.ps1
+cd <项目目录>
 idf.py set-target esp32s3      # 首次
 idf.py build
 idf.py -p COM6 flash
