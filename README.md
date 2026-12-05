@@ -21,6 +21,10 @@
 
 Wiring tables, power and grounding notes, audio-output options and operating instructions are in the Chinese sections below.
 
+### Acknowledgements
+
+API usage patterns, cookie/QR login flow and quality-handling ideas were informed by [**Suxiaoqinx/Netease_url**](https://github.com/Suxiaoqinx/Netease_url), a NetEase Cloud Music lossless parser released under the MIT License. Many thanks to its author and contributors.
+
 ---
 
 ## 中文简介
@@ -30,7 +34,7 @@ Wiring tables, power and grounding notes, audio-output options and operating ins
 工程目录：`<项目目录>`（例如 `%USERPROFILE%\Documents\Netease_Player`）
 
 - 已按 ESP-IDF **v6.1-beta1** 编译通过并烧录到 **COM6**
-- 已用 `Netease_url` 项目中的 Cookie 验证账号、歌单、收藏、每日推荐、搜索、无损 FLAC / MP3 播放
+- 已用 [Netease_url](https://github.com/Suxiaoqinx/Netease_url) 项目中的 Cookie 验证账号、歌单、收藏、每日推荐、搜索、无损 FLAC / MP3 播放
 - Wi-Fi 最多保存 8 个网络，按最近成功连接顺序优先尝试；密码错误/AP 不在线自动切换下一个
 - **设置 → 扫码登录**：屏幕直接显示网易云二维码，并开放最长 5 分钟的局域网 Cookie 登录
 - 账号凭据保存于 NVS；硬件端可长按确认退出登录，固件不嵌入 `main/cookie.txt`
@@ -572,3 +576,10 @@ python tools/upload_sd.py --port COM6 --only fonts/full.ttf
 - 全屏 flush 时加入时间域帧混合：新帧 81% + 上一帧 19%，静态画面会自动收敛，滚动文字/页面切换/封面旋转会产生短拖影，使 30 fps 动画看起来更平滑。
 - 动态模糊在 RGB565 原生缓冲上执行，之后再做 SPI 字节交换，不影响颜色顺序。
 - 实际 USB 摄像头截图确认：主页列表、播放页标题/艺术家/歌词/封面显示正常，无条带撕裂。
+
+---
+
+## 致谢
+
+- [**Suxiaoqinx/Netease_url**](https://github.com/Suxiaoqinx/Netease_url) —— 网易云音乐无损解析（MIT License）。本项目的网易云接口调用、Cookie 扫码登录、音质解析与下载思路参考了该项目，特此鸣谢。
+- 感谢该项目作者 Suxiaoqinx 及所有贡献者。
