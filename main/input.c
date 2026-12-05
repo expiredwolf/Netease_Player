@@ -2,6 +2,7 @@
 #include "board.h"
 #include "driver/gpio.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include <string.h>
@@ -54,12 +55,12 @@ static void scan_task(void *arg)
                 if (k->stable) {
                     k->pressed_at = now;
                     k->last_repeat = now;
-                    input_event_t ev = {.key = k->key, .action = INPUT_PRESS};
-                    xQueueSend(s_queue, &ev, 0);
-                } else {
-                    input_event_t ev = {.key = k->key, .action = INPUT_RELEASE};
-                    xQueueSend(s_queue, &ev, 0);
                 }
+                input_event_t ev = {
+                    .key = k->key, .action = k->stable ? INPUT_PRESS : INPUT_RELEASE,
+                    .time_ms = esp_timer_get_time() / 1000,
+                };
+                xQueueSend(s_queue, &ev, 0);
             }
             if (k->stable && k->repeat && (now - k->pressed_at) >= repeat_delay &&
                 (now - k->last_repeat) >= repeat_period) {

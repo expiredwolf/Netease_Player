@@ -2,6 +2,8 @@
 #include <stdbool.h>
 #include "esp_err.h"
 #include "netease.h"
+#include "netease_login.h"
+#include "cover_cache.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
 
@@ -17,22 +19,35 @@ typedef enum {
     NET_LIKE,
     NET_LYRICS,
     NET_COVER,
+    NET_LOCAL_METADATA,
+    NET_LOGIN_QR_START,
+    NET_LOGIN_QR_POLL,
+    NET_LOGIN_COOKIE,
 } net_req_type_t;
 
 typedef struct {
     net_req_type_t type;
     uint32_t seq;
+    uint32_t cookie_generation;
     int64_t id;
     int limit;
     bool like;
     char keyword[64];
     char title[80];
-    char cover[256];
+    union {
+        char cover[TRACK_COVER_LEN];
+        char *local_path;
+        char login_key[NE_QR_KEY_SIZE];
+        char *login_cookie;
+    };
+    uint32_t player_request;
+    uint32_t card_generation;
 } net_req_t;
 
 typedef struct {
     net_req_type_t type;
     uint32_t seq;
+    uint32_t cookie_generation;
     esp_err_t err;
     char error[96];
     int64_t id;
@@ -44,9 +59,18 @@ typedef struct {
     ne_playlist_t *playlists;
     ne_account_t account;
     int64_t *liked;
+    ne_lyric_t lyrics;
+    cover_image_t cover;
+    char *local_lyrics;
+    uint32_t card_generation;
+    int login_code;
+    char login_key[NE_QR_KEY_SIZE];
+    char *login_cookie;
 } net_result_t;
 
 void net_task_start(void);
+/* On success the queue takes ownership of local_path or login_cookie for
+ * NET_LOCAL_METADATA and NET_LOGIN_COOKIE requests, respectively. */
 bool net_request(const net_req_t *req);
 QueueHandle_t net_result_queue(void);
 void net_result_free(net_result_t *res);

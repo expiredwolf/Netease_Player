@@ -3,6 +3,7 @@
 #include "nvs_flash.h"
 #include "nvs.h"
 #include "esp_log.h"
+#include <stdatomic.h>
 #include <string.h>
 #include <strings.h>
 #include <stdio.h>
@@ -10,14 +11,10 @@
 static const char *TAG = "config";
 static const char *NS = "cfg";
 
-/* Embedded at build time from main/cookie.txt. */
-extern const uint8_t cookie_txt_start[] asm("_binary_cookie_txt_start");
-extern const uint8_t cookie_txt_end[]   asm("_binary_cookie_txt_end");
+static atomic_uint s_cookie_generation;
 
-static char s_cookie[COOKIE_MAX_LEN];
-
-static const char *quality_names[] = {"标准", "极高", "无损", "Hi-Res", "母带"};
-static const char *quality_levels[] = {"standard", "exhigh", "lossless", "hires", "jymaster"};
+static const char *const quality_names[QUALITY_COUNT] = {"标准", "极高", "无损", "高清环绕", "超清母带"};
+static const char *const quality_levels[QUALITY_COUNT] = {"standard", "exhigh", "lossless", "jyeffect", "jymaster"};
 
 esp_err_t config_store_init(void)
 {
@@ -26,6 +23,8 @@ esp_err_t config_store_init(void)
 
 static esp_err_t get_str(const char *key, char *out, size_t out_len)
 {
+    if (!out || !out_len) return ESP_ERR_INVALID_ARG;
+    out[0] = '\0';
     nvs_handle_t h;
     esp_err_t err = nvs_open(NS, NVS_READONLY, &h);
     if (err != ESP_OK) return err;
@@ -201,74 +200,94 @@ esp_err_t config_set_wifi(const char *ssid, const char *pass)
     return config_add_wifi_network(ssid, pass);
 }
 
-/* Normalise "k=v; k2=v2" / line separated cookie text into a single header. */
-static void normalise_cookie(const char *in, char *out, size_t out_len)
+static const char *cookie_value(const char *in)
 {
+    if (strncmp(in, "\xef\xbb\xbf", 3) == 0) in += 3;
+    in += strspn(in, " \t\r\n");
+    if (strncasecmp(in, "Cookie:", 7) == 0) in += 7;
+    return in + strspn(in, " \t\r\n");
+}
+
+static bool has_login_values(const char *cookie)
+{
+    bool login = false;
+    while (*cookie) {
+        size_t len = strcspn(cookie, ";");
+        if (len > 8 && memcmp(cookie, "MUSIC_U=", 8) == 0) login = true;
+        for (size_t i = 0; i < len; i++) {
+            unsigned char c = cookie[i];
+            if (c < 0x20 || c == 0x7f) return false;
+        }
+        cookie += len + strspn(cookie + len, "; ");
+    }
+    return login;
+}
+
+/* Accept pasted Cookie headers and line-separated pairs without truncating. */
+bool config_cookie_normalize(const char *in, char *out, size_t out_len)
+{
+    if (!out || !out_len) return false;
+    out[0] = '\0';
+    if (!in) return false;
     size_t o = 0;
-    bool pending_space = false;
-    while (*in && o + 1 < out_len) {
-        char c = *in++;
-        if (c == '\r' || c == '\n') c = ';';
-        if (c == ';') {
-            pending_space = true;
+    bool separator = false;
+    for (in = cookie_value(in); *in; in++) {
+        unsigned char c = *in;
+        if (c == ';' || c == '\r' || c == '\n') {
+            separator = o != 0;
             continue;
         }
-        if (c == ' ' || c == '\t') {
-            if (o == 0) continue;
-            continue;
+        if (c == ' ' || c == '\t') continue;
+        if (c < 0x20 || c == 0x7f || out_len - o < (separator ? 4 : 2)) {
+            out[0] = '\0';
+            return false;
         }
-        if (pending_space && o > 0) {
-            if (o + 2 < out_len) {
-                out[o++] = ';';
-                out[o++] = ' ';
-            }
-            pending_space = false;
+        if (separator) {
+            out[o++] = ';';
+            out[o++] = ' ';
+            separator = false;
         }
         out[o++] = c;
     }
-    out[o] = 0;
+    out[o] = '\0';
+    if (has_login_values(out)) return true;
+    out[0] = '\0';
+    return false;
 }
 
-void config_cookie_normalize(const char *in, char *out, size_t out_len)
+bool config_get_cookie(char *out, size_t out_len)
 {
-    normalise_cookie(in ? in : "", out, out_len);
+    if (get_str("cookie", out, out_len) != ESP_OK) return false;
+    const char *value = cookie_value(out);
+    if (!has_login_values(value)) {
+        out[0] = '\0';
+        return false;
+    }
+    memmove(out, value, strlen(value) + 1);
+    return true;
 }
 
-const char *config_get_cookie(void)
+bool config_has_cookie(void)
 {
     nvs_handle_t h;
-    uint8_t off = 0;
-    if (nvs_open(NS, NVS_READONLY, &h) == ESP_OK) {
-        nvs_get_u8(h, "cookie_off", &off);
-        nvs_close(h);
-    }
-    if (off) {
-        s_cookie[0] = 0;
-        return s_cookie;
-    }
-    char tmp[COOKIE_MAX_LEN];
-    tmp[0] = 0;
-    get_str("cookie", tmp, sizeof(tmp));
-    if (tmp[0] == 0) {
-        size_t len = (size_t)(cookie_txt_end - cookie_txt_start);
-        if (len >= sizeof(tmp)) len = sizeof(tmp) - 1;
-        memcpy(tmp, cookie_txt_start, len);
-        tmp[len] = 0;
-    }
-    /* Drop a possible BOM / "Cookie:" prefix. */
-    char *p = tmp;
-    if ((uint8_t)p[0] == 0xEF && (uint8_t)p[1] == 0xBB && (uint8_t)p[2] == 0xBF) p += 3;
-    if (strncasecmp(p, "Cookie:", 7) == 0) p += 7;
-    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') p++;
-    normalise_cookie(p, s_cookie, sizeof(s_cookie));
-    return s_cookie;
+    if (nvs_open(NS, NVS_READONLY, &h) != ESP_OK) return false;
+    size_t len = 0;
+    esp_err_t err = nvs_get_str(h, "cookie", NULL, &len);
+    nvs_close(h);
+    return err == ESP_OK && len > 1 && len <= COOKIE_MAX_LEN;
+}
+
+uint32_t config_cookie_generation(void)
+{
+    return atomic_load(&s_cookie_generation);
 }
 
 esp_err_t config_set_cookie(const char *cookie)
 {
     char normal[COOKIE_MAX_LEN];
-    config_cookie_normalize(cookie, normal, sizeof(normal));
-    if (!normal[0]) return ESP_ERR_INVALID_ARG;
+    if (!config_cookie_normalize(cookie, normal, sizeof(normal))) {
+        return ESP_ERR_INVALID_ARG;
+    }
     nvs_handle_t h;
     esp_err_t err = nvs_open(NS, NVS_READWRITE, &h);
     if (err != ESP_OK) return err;
@@ -276,6 +295,7 @@ esp_err_t config_set_cookie(const char *cookie)
     if (err == ESP_OK) err = nvs_set_u8(h, "cookie_off", 0);
     if (err == ESP_OK) err = nvs_commit(h);
     nvs_close(h);
+    if (err == ESP_OK) atomic_fetch_add(&s_cookie_generation, 1);
     return err;
 }
 
@@ -289,7 +309,7 @@ esp_err_t config_clear_cookie(void)
     if (err == ESP_OK) err = nvs_set_u8(h, "cookie_off", 1);
     if (err == ESP_OK) err = nvs_commit(h);
     nvs_close(h);
-    if (err == ESP_OK) s_cookie[0] = 0;
+    if (err == ESP_OK) atomic_fetch_add(&s_cookie_generation, 1);
     return err;
 }
 
@@ -340,30 +360,45 @@ void config_set_volume(int volume)
     config_set_int("volume", volume);
 }
 
+int config_get_brightness(void)
+{
+    int value = config_get_int("brightness", 100);
+    if (value < 20) value = 20;
+    if (value > 100) value = 100;
+    return value;
+}
+
+void config_set_brightness(int brightness)
+{
+    if (brightness < 20) brightness = 20;
+    if (brightness > 100) brightness = 100;
+    config_set_int("brightness", brightness);
+}
+
 int config_get_quality(void)
 {
     int q = config_get_int("quality", AUDIO_LEVEL_DEFAULT);
     if (q < 0) q = 0;
-    if (q > 4) q = 4;
+    if (q >= QUALITY_COUNT) q = QUALITY_COUNT - 1;
     return q;
 }
 
 void config_set_quality(int quality)
 {
     if (quality < 0) quality = 0;
-    if (quality > 4) quality = 4;
+    if (quality >= QUALITY_COUNT) quality = QUALITY_COUNT - 1;
     config_set_int("quality", quality);
     ESP_LOGI(TAG, "quality -> %s", quality_levels[quality]);
 }
 
 const char *config_quality_name(int quality)
 {
-    if (quality < 0 || quality > 4) quality = 0;
+    if (quality < 0 || quality >= QUALITY_COUNT) quality = 0;
     return quality_names[quality];
 }
 
 const char *config_quality_level(int quality)
 {
-    if (quality < 0 || quality > 4) quality = 0;
+    if (quality < 0 || quality >= QUALITY_COUNT) quality = 0;
     return quality_levels[quality];
 }

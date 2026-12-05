@@ -41652,10 +41652,11 @@ static const lv_font_fmt_txt_glyph_dsc_t glyph_dsc[] = {
     {.bitmap_index = 4083, .adv_w = 256, .box_w = 12, .box_h = 12, .ofs_x = 2, .ofs_y = 0},
     {.bitmap_index = 4155, .adv_w = 256, .box_w = 12, .box_h = 11, .ofs_x = 2, .ofs_y = 1},
     {.bitmap_index = 4221, .adv_w = 229, .box_w = 14, .box_h = 1, .ofs_x = 0, .ofs_y = 4},
-    {.bitmap_index = 4228, .adv_w = 256, .box_w = 4, .box_h = 5, .ofs_x = 12, .ofs_y = 9},
-    {.bitmap_index = 4238, .adv_w = 256, .box_w = 4, .box_h = 6, .ofs_x = 0, .ofs_y = 9},
-    {.bitmap_index = 4250, .adv_w = 256, .box_w = 7, .box_h = 5, .ofs_x = 9, .ofs_y = 9},
-    {.bitmap_index = 4268, .adv_w = 256, .box_w = 7, .box_h = 6, .ofs_x = 0, .ofs_y = 9},
+    /* U+2018/U+2019 and U+201C/U+201D: one pixel on either side of the quote. */
+    {.bitmap_index = 4228, .adv_w = 96, .box_w = 4, .box_h = 5, .ofs_x = 1, .ofs_y = 9},
+    {.bitmap_index = 4238, .adv_w = 96, .box_w = 4, .box_h = 6, .ofs_x = 1, .ofs_y = 9},
+    {.bitmap_index = 4250, .adv_w = 144, .box_w = 7, .box_h = 5, .ofs_x = 1, .ofs_y = 9},
+    {.bitmap_index = 4268, .adv_w = 144, .box_w = 7, .box_h = 6, .ofs_x = 1, .ofs_y = 9},
     {.bitmap_index = 4289, .adv_w = 256, .box_w = 14, .box_h = 3, .ofs_x = 1, .ofs_y = 5},
     {.bitmap_index = 4310, .adv_w = 256, .box_w = 16, .box_h = 14, .ofs_x = 0, .ofs_y = -1},
     {.bitmap_index = 4422, .adv_w = 256, .box_w = 16, .box_h = 9, .ofs_x = 0, .ofs_y = 2},
@@ -45495,4 +45496,3 @@ lv_font_t lv_font_common_16 = {
 
 
 #endif /*#if LV_FONT_COMMON_16*/
-

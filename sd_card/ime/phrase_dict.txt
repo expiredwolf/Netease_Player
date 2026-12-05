@@ -1,3 +1,7 @@
+nihao	你好
+nahun	那混
+nihai	你还
+nihui	你会
 yige	一个
 zhongguo	中国
 women	我们
@@ -6815,7 +6819,6 @@ hudi	忽地
 cangbai	苍白
 xingshi	行驶
 ali	阿里
-nihao	你好
 xiechu	写出
 shuangxi	双喜
 shiti	实体

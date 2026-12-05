@@ -7,53 +7,30 @@
 - 已按 ESP-IDF **v6.1-beta1** 编译通过并烧录到 **COM6**
 - 已用 `Netease_url` 项目中的 Cookie 验证账号、歌单、收藏、每日推荐、搜索、无损 FLAC / MP3 播放
 - Wi-Fi 最多保存 8 个网络，按最近成功连接顺序优先尝试；密码错误/AP 不在线自动切换下一个
-- 联入 Wi-Fi 后自动开启 **局域网调试后台**，内置 **网易云扫码登录窗口**，也可直接粘贴 Cookie（输入时自动验证账号/会员等级）
-- 硬件端支持 **退出登录**，永久清除 Cookie（NVS 标记，重启不会回退到内置 Cookie）
+- **设置 → 扫码登录**：屏幕直接显示网易云二维码，并开放最长 5 分钟的局域网 Cookie 登录
+- 账号凭据保存于 NVS；硬件端可长按确认退出登录，固件不嵌入 `main/cookie.txt`
 - 支持 **jymaster 母带音质 192 kHz / 24-bit FLAC**，PCM5102A 输出
 - 固件大小约 **4.99 MB**，app 分区 6 MB，剩余约 21%
 
 ---
 
-## v2.0 改造摘要（LVGL 彩色 UI）
+## v3.2（LVGL 彩色 UI）
 
-> 下面的旧 OLED 接线/UI 章节保留作历史参考；实际固件已切换到 ST7789 + LVGL。
+> 当前固件使用 ST7789 + LVGL。引脚、上拉和供电见[推荐接线](#3-推荐接线)。
 
-- **显示**：1.54" 240×240 ST7789 IPS，SPI，LVGL 9.3，彩色圆角卡片 UI
-- **字体**：Flash 内置 16px 常用汉字字库 + 扩展字库（日/韩/俄/特殊符号，2bpp）；SD 卡放完整 `full.ttf`，通过 TinyTTF 按需加载
-- **中文输入**：26 键 / 9 键；全拼、小鹤双拼、词组上屏、词语联想；候选来自 SD 词库
+- **显示**：1.54" 240×240 ST7789，双列主页；方向键移动焦点，中键确认
+- **播放页**：专辑封面、居中的当前歌词、实际采样率/位深；歌词优先完整换行，超出歌词区时横向滚动，单行保留 YRC 逐字高亮
+- **设置**：新增屏幕亮度（20%–100%，重启保留）；列表滚动并显示当前项位置
+- **字体**：使用 Flash 内置 16px 常用汉字与扩展字库；运行时不读取 SD 上的 TTF
+- **中英文输入**：26 键 / 9 键；全拼、小鹤双拼、词组上屏；候选来自 SD 词库
   - `中`：中文/英文切换
   - `拼`：全拼/小鹤双拼切换
   - `K9`：切换到 9 键；9 键界面 `AB` 返回 26 键
   - 左右键在每行首尾循环
-- **封面/歌词**：播放页显示专辑封面；LRC 实时歌词，接口有 `yrc` 时解析逐字时间
-- **下载**：按当前音质下载到 `SD:/Music/Netease_Download`，写 MP3 ID3v2.4 或 FLAC Vorbis Comment + PICTURE，并生成同名 `.lrc`
-- **本地播放**：递归扫描 SD 卡 MP3/FLAC，支持 44.1/48/96/192 kHz、16/24-bit
+- **下载**：按当前音质写入 `SD:/Music/Netease_Download`；音频写完并检查后才发布到曲库，文件名包含歌曲 ID 和音质偏好
+- **本地播放**：递归扫描 SD 卡 MP3/FLAC，支持 44.1/48/96/192 kHz、16/24-bit；封面和歌词在后台读取
 - **SD**：SDMMC 1-bit，FAT32/exFAT，最大 2 TB；LVGL 通过 POSIX FS 读取字库/图片
-- **按键**：五向开关 + BACK/PREV/PLAY/NEXT/FAV；输入法候选行用 UP 进入、左右选择、CENTER 上屏
-
-### v2.0 接线
-
-| 模块 | 信号 | ESP32-S3 |
-|---|---|---|
-| ST7789 | SCLK | GPIO38 |
-| ST7789 | MOSI/SDA | GPIO39 |
-| ST7789 | CS | GPIO40 |
-| ST7789 | DC | GPIO41 |
-| ST7789 | RST | GPIO42 |
-| ST7789 | BLK | GPIO47（LEDC PWM） |
-| SD | CLK | GPIO8 |
-| SD | CMD | GPIO9 |
-| SD | D0 | GPIO16（原 PREV 按键，PREV 改用五向左键） |
-| PCM5102A | BCK | GPIO5 |
-| PCM5102A | LRCK | GPIO6 |
-| PCM5102A | DIN | GPIO7 |
-| PCM5102A | SCK/MCLK | GPIO4（模块 SCK 接地时可不接） |
-| PCM5102A | XSMT | GPIO1 |
-| 五向开关 | UP/DOWN/LEFT/RIGHT/CENTER | GPIO10/11/12/13/14 |
-| 按键 | BACK/PLAY/NEXT/FAV | GPIO15/17/18/21（PREV 用五向左键） |
-
-> GPIO38–42 是 JTAG 引脚，用作 LCD 后片上 JTAG 不可用；USB-Serial/JTAG 控制台仍可用。
-> 如果 1.54" 模块没有 CS，把 CS 接 GND，并在 `main/board.h` 调整。
+- **按键**：五向开关 + BACK/PLAY/NEXT/FAV；播放页用左键切上一首，输入法候选行用 UP 进入、左右选择、CENTER 上屏
 
 ### SD 卡内容
 
@@ -63,12 +40,12 @@
 fonts/full.ttf
 ime/char_dict.txt
 ime/phrase_dict.txt
-ime/assoc.txt
+ime/english_dict.txt
 ime/shuangpin_xiaohe.txt
 Music/Netease_Download/
 ```
 
-详见 `sd_card/README.md`。没有 SD 卡时仍可正常显示常用中文、联网播放；完整字库、中文词库、下载和本地播放需要 SD 卡。
+详见 `sd_card/README.md`。没有 SD 卡时仍可输入原文搜索并联网播放；中英文候选、下载和本地播放需要 SD 卡。`fonts/full.ttf` 保留作备用字库。
 
 ---
 
@@ -80,17 +57,17 @@ Music/Netease_Download/
 | 我喜欢 | 读取账号“我喜欢的音乐”歌单，200+ 首实测 |
 | 我的歌单 | 自建 + 收藏歌单，共 25 个实测 |
 | 每日推荐 | 通过 weapi 拉取每日 30 首推荐 |
-| 收藏/取消收藏 | `FAV` 按键调用 `weapi/radio/like`，实时更新心形图标 |
-| 音质 | 标准 128k / 极高 320k / 无损 FLAC / Hi-Res / 母带 jymaster (192 kHz / 24-bit)；自动降级；下一首生效 |
+| 收藏/取消收藏 | 在线歌曲的播放页内按 `FAV` |
+| 最高音质 | 标准 `standard`（128 kbps MP3）/ 极高 `exhigh`（320 kbps MP3）/ 无损 `lossless`（最高 48kHz/16bit FLAC）/ 高清环绕 `jyeffect`（最高 96kHz/24bit）/ 超清母带 `jymaster`（最高 192kHz/24bit）；歌曲不可用或启动缓冲不足时降级，下一首生效 |
 | 位深 | 解码 16/24/32-bit 自适应，24-bit 数据以 32-bit I2S 左对齐输出，不截断成 16-bit |
 | 退出登录 | 设置 → 退出登录，确认后永久清除 Cookie，账号/歌单/喜欢列表同步清空 |
-| 播放 | MP3 / FLAC 流式解码，32-bit I2S 输出，MCLK 256fs（192k 用 128fs） |
-| 控制 | 五向开关 + BACK / PREV / PLAY / NEXT / FAV 五个按键 |
+| 播放 | MP3 / FLAC 流式解码，双声道 32-bit I²S；PCM5102A 可用 BCK 内部 PLL |
+| 控制 | 五向开关 + BACK / PLAY / NEXT / FAV 四个按键 |
 | 配网 | 首次开机或全部网络连接失败自动开热点；最多保存 8 个 Wi-Fi，自动按最近连接顺序尝试 |
-| 局域网后台 | 连上 Wi-Fi 后访问 `http://<设备IP>/`，查看网络/账号/播放器/内存状态，可刷新账号 |
-| 扫码登录 | 后台 `/login` 内嵌网易云二维码登录窗口，扫码确认后自动提取 `MUSIC_U` 并立即生效 |
-| Cookie 直填 | `/login` 支持粘贴 Cookie，输入时自动请求验证并显示昵称、UID、会员等级与到期时间；点击保存后立即生效 |
-| OLED | SSD1306 128×64，全中文 + 日文假名 + 全 CJK 字体，滚动标题、进度、音量、心形 |
+| 局域网后台 | 从设备开启并输入随机口令后，可看网络、账号、播放和存储状态 |
+| 扫码登录 | 扫设备屏幕的二维码，或在同网段打开 `/login` 填写 Cookie |
+| Cookie 直填 | 只在设备的 WPA2 配网热点上提供，保存后重启同步账号 |
+| 屏幕 | ST7789 240×240，双列主页、曲库列表、封面和实时歌词 |
 | 状态 | Wi-Fi 信号、时间、账号、播放状态、错误提示 |
 
 ---
@@ -99,9 +76,10 @@ Music/Netease_Download/
 
 - ESP32-S3-N16R8 开发板（16 MB Flash + 8 MB Octal PSRAM）
 - PCM5102A I2S DAC 模块（带 3.5mm 输出或 LOUT/ROUT 焊盘）
-- 0.96" 128×64 I2C OLED（SSD1306，地址 0x3C 或 0x3D）
+- 1.54" 240×240 ST7789 SPI 屏；用裸 FPC 屏时需匹配的转接板和背光驱动
+- 3.3 V microSD 卡座或支持原生 SDMMC 的转接板
 - 五向导航开关（5 个方向独立引脚，公共端接地）
-- 5 个轻触按键
+- 4 个轻触按键
 - 3.5mm 耳机座 / 功放板（可选，见第 4 节）
 - 杜邦线、USB 数据线
 
@@ -109,96 +87,75 @@ Music/Netease_Download/
 
 ---
 
-## 3. 接线
+## 3. 推荐接线
 
-### 3.1 PCM5102A（I2S DAC）
+SD、I²S 数据线和按键沿用现有 GPIO。新布线建议把 **LCD SCLK 从 GPIO38 移到 GPIO2**：原版 DevKitC-1 的 RGB 灯在 GPIO48，v1.1 改在 GPIO38，换到 GPIO2 可避开板载灯。现有屏幕接在 GPIO38 且运行稳定时，可以继续用原固件；下表的推荐接法需配合本节末尾的固件。
 
-| ESP32-S3 | PCM5102A | 说明 |
+| 模块 | 信号 | 推荐连接 |
 |---|---|---|
-| 3V3 | VIN | 若模块明确标注 5V 输入且自带 LDO，可接 5V；逻辑仍为 3.3V |
-| GND | GND / AGND | 必须共地 |
-| GPIO4 | SCK | MCLK，256×fs（44.1k 时 11.2888 MHz） |
-| GPIO5 | BCK | 位时钟 |
-| GPIO6 | LRCK | 左右声道时钟 |
-| GPIO7 | DIN | 音频数据 |
-| GPIO1 | XSMT | 软静音，高电平解除静音；固件控制 |
-| GND | FMT | I2S Philips 格式 |
-| GND | DEMP | 关闭去加重 |
-| GND | FLT | 普通滤波器延迟 |
-| — | LOUT | 左声道线路输出 |
-| — | ROUT | 右声道线路输出 |
+| ST7789 | SCLK / SCL | **GPIO2**；现有接线是 GPIO38 |
+| ST7789 | MOSI / SDA | GPIO39（SPI 数据） |
+| ST7789 | CS、DC、RST | 依次 GPIO40、GPIO41、GPIO42 |
+| ST7789 | 背光调光 | GPIO47 → 模块的 3.3 V PWM/EN 输入，或外部背光驱动；默认高电平点亮 |
+| microSD（SDMMC 1-bit） | CLK、CMD、DAT0 | 依次 GPIO8、GPIO9、GPIO16 |
+| microSD | DAT1、DAT2、DAT3 | 各通过 10 kΩ 上拉到卡座的 3.3 V，不接 ESP32 |
+| PCM5102A | BCK、LRCK/WS、DIN | 依次 GPIO5、GPIO6、GPIO7 |
+| PCM5102A | SCK / MCLK | 三线模式：**DAC 的 SCK 接地，GPIO4 不接** |
+| PCM5102A | XSMT / XMT | GPIO1；低电平静音，先确认模块没有把此脚硬接到电源 |
+| 五向开关 | UP、DOWN、LEFT、RIGHT、CENTER | 依次 GPIO10、GPIO11、GPIO12、GPIO13、GPIO14；COM 接 GND |
+| 独立按键 | BACK、PLAY、NEXT、FAV | 依次 GPIO15、GPIO17、GPIO18、GPIO21；按键另一端接 GND |
 
-注意：
+**GPIO16 是 SD 的 DAT0。** 如果仍有旧 PREV 按键接在 GPIO16，先断开；上一首用播放页左键。GPIO8/9 也不再接 OLED。GPIO39–42 用作 LCD 后不接外部四线 JTAG；原生 USB Serial/JTAG 仍用 GPIO19/20，UART0 日志仍用 GPIO43/44。本工程避开启动绑带 GPIO0/3/45/46 和 Flash/PSRAM 的 GPIO26–37。
 
-- 如果模块的 **SCK 已经用跳线接地**（使用内部 PLL），则**不要**再接 GPIO4；两种时钟方式只能选一种。
-- PCM5102A 是 **线路输出（约 2.1 Vrms）**，不是耳机功放。直接接 32Ω 耳机声音会偏小、失真；请接有源音箱，或加一级耳机功放（TPA6132A2 / MAX97220 / PAM8403 等）。
-- 模拟输出建议使用屏蔽线，LOUT/ROUT 与 GND 双绞；DAC 电源脚附近加 100 µF + 100 nF。
-- 追求更高音质可用独立低噪声 3.3V LDO 给 DAC 供电，数字地与模拟地在 DAC 附近单点连接。
+### 3.1 供电和地线
 
-### 3.2 OLED（I2C）
+- ESP32、屏、SD 卡、DAC 和功放信号输入共地。SD、屏幕背光和功放的供电/地线从电源分支引出，别让背光或功放电流经过 DAC 的信号地线。原型用可靠的 USB 5 V 供电，确认开发板的 3.3 V 稳压器能承受 Wi-Fi、背光和 SD 同时工作；外设若单独稳压，仍须共地并随主机上电，两个稳压输出不要并联。
+- 卡座和屏幕数字电源入口分别就近放 **100 nF + 10 µF**。卡座写入时若有掉压，可增加储能到约 22–47 µF，并检查电源、线长和地回路。所有接 ESP32 的逻辑信号须兼容 3.3 V。
 
-| ESP32-S3 | OLED | 说明 |
-|---|---|---|
-| 3V3 | VCC | 3.3V |
-| GND | GND | |
-| GPIO8 | SDA | 400 kHz，模块自带上拉 |
-| GPIO9 | SCL | |
+### 3.2 ST7789 和背光
 
-- 默认地址 **0x3C**，固件也会探测 **0x3D**。
-- 如果显示整体左/右偏移 2 像素，说明是 **SH1106** 而非 SSD1306：把 `main/board.h` 中 `OLED_SH1106` 改为 `1` 后重新编译。
-- 上电日志若出现 `no SSD1306 found`，先检查 SDA/SCL 是否接反、模块是否 3.3V 供电。
+- SCLK、MOSI 尽量短并各自贴着地线走。杜邦线/FPC 转接原型可在 **ESP32 端**从 SCLK 串 **33 Ω** 起步，MOSI 需要时同样处理。推荐固件用 **12 MHz** 起步；比现有 40 MHz 更有布线余量，但全屏刷新会变慢。确认屏幕规格和显示稳定后再提高时钟。
+- 裸 FPC 转接板不一定有稳压、限流或背光开关。按屏幕料号确认数字电源、`IOVCC`、`LEDA`/`LEDK` 及背光额定电流。若屏要求 1.8 V I/O，要加对应的电平转换。
+- **GPIO47 只输出 PWM 控制，不给背光 LED 供电。** 有 3.3 V 兼容 PWM/EN 输入的模块，接其控制端；裸 LED 且阴极可独立引出时，用下面的低边开关。限流按背光电压和额定电流选电阻或恒流驱动。
 
-### 3.3 五向开关（导航）
-
-五向开关通常有 5 个方向脚 + 1 个公共脚：
-
-| 五向开关 | ESP32-S3 |
-|---|---|
-| COM / 公共端 | GND |
-| UP | GPIO10 |
-| DOWN | GPIO11 |
-| LEFT | GPIO12 |
-| RIGHT | GPIO13 |
-| CENTER / OK | GPIO14 |
-
-- 固件使用内部上拉，按下为低电平。
-- 若你的模块是“模拟摇杆”（X/Y 两个电位器 + 按键），本工程不能直接使用，需要改成 5 个独立方向开关或修改输入驱动为 ADC。
-
-### 3.4 独立按键
-
-按键一端接 GPIO，另一端接 GND：
-
-| 按键 | ESP32-S3 | 功能 |
-|---|---|---|
-| BACK | GPIO15 | 返回 / 取消 |
-| PREV | GPIO16 | 上一首 |
-| PLAY | GPIO17 | 播放 / 暂停 |
-| NEXT | GPIO18 | 下一首 |
-| FAV | GPIO21 | 收藏 / 取消收藏 |
-
-- 内部上拉，按下为低；可选在每个按键并联 100 nF 到 GND 作硬件消抖。
-
-### 3.5 接线示意图
-
+```text
+背光电源 ── 限流 ── LEDA → 背光 LED → LEDK ── D(Q1)
+                                             S(Q1) ── GND
+GPIO47 ── 100 Ω ──┬── G(Q1)
+                  └── 100 kΩ ── GND
+Q1：在 3.3 V 栅压下能充分导通的 N 沟道 MOSFET
 ```
-                    ESP32-S3-N16R8
-                 ┌─────────────────┐
-   USB ──────────┤ USB             │
-                 │ 3V3 ────────────┼──── PCM5102A VIN
-                 │ GND ────────────┼──── PCM5102A GND / AGND
-                 │ GPIO4 ──────────┼──── PCM5102A SCK  (MCLK)
-                 │ GPIO5 ──────────┼──── PCM5102A BCK
-                 │ GPIO6 ──────────┼──── PCM5102A LRCK
-                 │ GPIO7 ──────────┼──── PCM5102A DIN
-                 │ GPIO1 ──────────┼──── PCM5102A XSMT
-                 │ 3V3 ────────────┼──── OLED VCC
-                 │ GND ────────────┼──── OLED GND
-                 │ GPIO8 ──────────┼──── OLED SDA
-                 │ GPIO9 ──────────┼──── OLED SCL
-                 │ GPIO10..14 ─────┼──── 五向开关 UP/DOWN/LEFT/RIGHT/CENTER
-                 │ GPIO15..18,21 ──┼──── BACK/PREV/PLAY/NEXT/FAV → GND
-                 └─────────────────┘
+
+如果屏只引出 LEDA 而 LEDK 已共地，改用高边开关或有 PWM/EN 的背光驱动，别切断整块屏的地。CS 接 GPIO40 时，可在屏端用 10 kΩ 上拉至 `IOVCC`，让上电时保持未选中。模块若已在板上把 CS 可靠拉低，且 SPI 总线只接这一块屏，可在 `main/board.h` 将 `PIN_LCD_CS` 设为 `-1`。
+
+### 3.3 microSD
+
+- **CMD、DAT0、DAT1、DAT2、DAT3 各用一颗 10 kΩ 上拉到卡座 3.3 V**。即使只接一位数据，未用的 DAT1–DAT3 也在卡座侧上拉；CLK 不上拉。转接板已有对应上拉时不用再并一套。
+- 裸卡座的标准 microSD 触点编号：1 DAT2、2 DAT3、3 CMD、4 VDD、5 CLK、6 VSS（GND）、7 DAT0、8 DAT1。按卡座图纸核对编号方向。
+- 卡座用 3.3 V，CMD 必须双向。若现有模块是仅供 SPI 使用的 5 V 电平转换板，换成裸卡座转接板或明确支持 3.3 V 原生 SDMMC 的模块。SDCLK 有振铃时，可在 GPIO8 端串约 22–33 Ω，并缩短线、补相邻地回路。
+
+### 3.4 PCM5102A 和按键
+
+- 优先使用三线 I²S：BCK、LRCK、DIN，**DAC 的 SCK 接地**，GPIO4 不接。当前双声道 32-bit 槽的 BCK 是采样率的 64 倍，192 kHz 时为 12.288 MHz；BCK 尽量短并贴着地线。PCM5102A 手册不支持三线 PLL 下的 8 kHz；如需播放这类音源，保留外部 MCLK，SCK 接 GPIO4 且不能同时接地。背光 PWM 与 I²S 时钟、模拟 L/R 分开布线。
+- DAC 裸芯片电源与模块 VIN 的接法不同。VIN 若在标明 5 V 输入的板载稳压器前，按模块说明供电；明确标注 `3V3` 的输入用干净的 3.3 V。检查 `FMT=0`（Philips I²S）、`DEMP=0`。`XSMT` 接 GPIO1 时先断开固定高电平跳线（如有）；该节点可用 **10 kΩ 下拉**让上电期间保持静音。
+- 按键内部上拉、按下接地。面板引线较长或有误触发时，可在 MCU 端每路加 10 kΩ 上拉，必要时加 100 nF 对地。
+
+### 3.5 让固件匹配新接线
+
+默认构建沿用 GPIO38、40 MHz 和 GPIO4 MCLK。为新接线单独构建，避免误把换脚固件烧到旧接线：
+
+```powershell
+New-Item -ItemType Directory -Force build/stable-wiring | Out-Null
+$boardConfig = Join-Path (Resolve-Path build/stable-wiring) 'sdkconfig'
+if ((Test-Path sdkconfig) -and !(Test-Path $boardConfig)) {
+    Copy-Item sdkconfig $boardConfig
+}
+idf.py -B build/stable-wiring -D "SDKCONFIG=$boardConfig" -D IDF_TARGET=esp32s3 -D NETEASE_LCD_SCLK=2 -D NETEASE_LCD_SPI_MHZ=12 -D NETEASE_DAC_BCK_PLL=ON build
 ```
+
+若只想给现有接线降速，将 `NETEASE_LCD_SCLK` 留在 `38`；若 DAC 仍接外部 MCLK，将 `NETEASE_DAC_BCK_PLL` 设为 `OFF`。断电换好线后，用对应构建目录烧录：`idf.py -B build/stable-wiring -p COM6 flash`。
+
+参考：[Espressif SD 上拉要求](https://docs.espressif.com/projects/esp-idf/zh_CN/stable/esp32s3/api-reference/peripherals/sd_pullup_requirements.html)、[DevKitC-1 v1.1 硬件修订](https://docs.espressif.com/projects/esp-dev-kits/en/latest/esp32s3/esp32-s3-devkitc-1/user_guide_v1.1.html#hardware-revision-details)、[PCM5102A 手册](https://www.ti.com/lit/ds/symlink/pcm5102a.pdf)、[ST7789V 时序](https://newhavendisplay.com/content/datasheets/ST7789V.pdf)。
 
 ---
 
@@ -207,12 +164,8 @@ Music/Netease_Download/
 PCM5102A 输出的是 **line level**：
 
 - **有源音箱 / 功放**：LOUT、ROUT、GND 直接接功放输入即可。
-- **耳机**：推荐加耳机功放，例如：
-  - TPA6132A2 模块（3.3V，直接驱动 16～32Ω）
-  - MAX97220 模块
-  - PAM8403（适合小音箱，不适合高阻抗耳机）
-- 接线：PCM5102A LOUT → 功放 IN L，ROUT → IN R，GND 共地；功放输出接 3.5mm 耳机座。
-- 不建议把 8Ω 扬声器直接接 LOUT/ROUT。
+- **耳机**：LOUT、ROUT 接专用耳放的线路输入（如 TPA6132A2 或 MAX97220），耳机接耳放。PCM5102A 约 2.1 Vrms，推荐负载至少 1 kΩ，不能直接推 16–32 Ω 耳机。
+- **无源扬声器**：加扬声器功放。PAM8403 的扬声器输出是桥接输出，按每声道 `+`/`−` 接各自扬声器；输出负端不能共地。
 
 ---
 
@@ -221,17 +174,15 @@ PCM5102A 输出的是 **line level**：
 环境：ESP-IDF v6.1-beta1（本机 `C:\esp\v6.1-beta1\esp-idf`），目标 `esp32s3`。
 
 ```powershell
-C:\esp\v6.1-beta1\export.ps1
+C:\esp\v6.1-beta1\esp-idf\export.ps1
 cd C:\Users\ExpiredWolf\VS_Code_Project\Netease_Player
 idf.py set-target esp32s3      # 首次
 idf.py build
 idf.py -p COM6 flash
-idf.py -p COM6 monitor
 ```
 
-- 当前串口为 **COM6**（ESP32-S3 原生 USB Serial/JTAG）。
-- 若使用 CH343/UART 转接板，可把 `sdkconfig` 的控制台改为 UART0（GPIO43/44），烧录端口用 COM5；本工程已分别验证两种连接。
-- `sdkconfig.defaults` 已配置 16 MB QIO Flash、8 MB Octal PSRAM @80 MHz、USB Serial/JTAG 控制台、6 MB app 分区。
+- **COM6** 为原生 USB Serial/JTAG 烧录口。运行日志和调试 shell 用 UART0（GPIO43/44，CH343 接入后运行 `idf.py -p COM5 monitor`）。
+- `sdkconfig.defaults` 已配置 16 MB QIO Flash、8 MB Octal PSRAM @80 MHz、UART0 控制台、6 MB app 分区。构建无需创建 `main/cookie.txt`。
 - 依赖 `espressif/esp_audio_codec 2.6.2`（组件管理器自动下载/使用缓存），cJSON 已内置在 `components/cjson`。
 - 若使用其他 IDF 版本（>=5.5），重新 `set-target` 即可；本工程在 6.1-beta1 下验证。
 
@@ -253,7 +204,7 @@ storage  0x610000   1 MB
 若 NVS 中没有 Wi-Fi，或保存的网络全部尝试失败，设备自动进入配网模式。每个网络最多等待 10 秒，密码错误/AP 不在线会立即尝试下一个；成功连接的网络会被移动到列表首位（最近连接优先）。最多保存 8 个网络：
 
 - 热点：`NeteasePlayer-XXXX`（XXXX 为 MAC 后两位）
-- 密码：`netease123`
+- 密码：每次开启热点重新生成，在设备屏幕上查看。
 - 浏览器打开：`http://192.168.4.1`
 - 在网页中填写：
   - Wi-Fi 名称 / 密码（2.4 GHz，ESP32-S3 不支持 5 GHz）
@@ -262,70 +213,30 @@ storage  0x610000   1 MB
 - 保存后设备自动重启并连接；新网络会插入保存列表首位。重复保存同一 SSID 会更新密码。
 - 要添加第二个网络：正常联网后进入“设置 → 配网”，再用手机保存另一个 Wi-Fi。
 
-OLED 会显示热点名、密码和管理地址。
+按 BACK 可关闭热点并回到设备菜单。
 
 ### 6.2 Cookie
 
-- 构建时会把 `main/cookie.txt` 嵌入固件，作为首次启动的 Cookie。
-- 配网页面填写的 Cookie 会保存到 NVS，优先级高于嵌入值，**不需要重新编译**。
-- 获取 Cookie：电脑浏览器登录 `music.163.com` → F12 → Network → 刷新 → 复制任意请求的 `Cookie`。
+- 优先使用设备扫码登录。同一局域网内可在 `/login` 手动更新 Cookie；设备自己的 WPA2 配网热点也支持单独更新 Cookie（需已有保存的 Wi-Fi）。
+- 登录成功后凭据保存在设备的 NVS，无需重新编译；旧固件存入 NVS 的凭据可以继续用。以前只写入固件的凭据需要扫码重新登录。
 - 无损 / Hi-Res 需要黑胶 VIP；母带 jymaster 还需要对应更高会员权益；不可用时固件会自动降级。
-- Cookie 属于敏感信息，请勿把本项目（含 `main/cookie.txt`）公开上传。
+- 如果本地还保留旧版 `main/cookie.txt`，它不参与编译，且由 `.gitignore` 忽略。
 
 ### 6.3 局域网调试后台 / 网易云扫码登录
 
-设备连接 Wi-Fi 后，应用会自动在 **80 端口**启动局域网后台：
+1. 设备联网后，进入「设备设置 → 扫码登录」。设备直接显示二维码，屏幕下方同时显示浏览器地址、用户名 `player` 和本次随机口令。
+2. 使用网易云音乐 App 扫设备屏幕并确认。二维码过期后按中键刷新。
+3. 也可在同一 Wi-Fi 的手机或电脑打开屏幕下方的 `/login` 地址，输入用户名和口令，再粘贴包含 `MUSIC_U` 的 Cookie。设备验证通过后才保存并同步账号，两种方式均无需重启。
+4. 按设备 BACK 关闭管理；断网或满 5 分钟也会关闭。管理页面使用 HTTP，只在可信局域网内打开。
 
-- 地址：`http://<设备IP>/`
-- IP 可在 OLED「设置 → 关于」查看，或串口日志中查找：
-  `web: LAN dashboard: http://192.168.9.103/`
-- 当前示例：`http://192.168.9.103/`（DHCP 地址可能变化）
-- 后台内容：
-  - Wi-Fi：IP、SSID、RSSI、已保存网络数（/8）、运行时间
-  - 网易云：账号昵称、UID、Cookie 是否配置及长度、音质
-  - 播放器：状态、进度、音量、歌曲 ID、错误信息
-  - 系统：内部 RAM、PSRAM、固件信息
-  - 按钮：刷新账号资料、进入扫码登录
-
-#### 直接输入 Cookie
-
-`http://<设备IP>/login` 页面下半部分提供 Cookie 输入框：
-
-- 粘贴 `MUSIC_U=...; __csrf=...` 后，输入框**上方**会自动显示验证状态
-- 验证成功后显示：账号昵称、UID、会员等级（如 `黑胶VIP Lv.5`）和到期日期
-- 点击“验证并保存 Cookie”后写入 NVS，并立即刷新设备账号；不会回显在后台其他页面
-- 如果设备刚执行了“退出登录”，粘贴新 Cookie 会解除清除标记
-
-#### 扫码登录流程
-
-1. 打开 `http://<设备IP>/login`
-2. 页面自动向网易云 eapi 请求 `unikey`，由 ESP32 本机生成二维码（SVG）
-3. 用网易云音乐 App 扫码，并在手机上确认登录
-4. 后台轮询状态：`801` 等待扫码 → `802` 已扫码待确认 → `803` 登录成功
-5. 设备从 `Set-Cookie` 提取 `MUSIC_U` / `__csrf`，先验证账号，再保存到 NVS
-6. 立即通知应用刷新账号、歌单、喜欢列表，无需重启
-
-> 这是**设备本机生成的网易云扫码登录窗口**，不是嵌入官方网页的 iframe。官方网页禁止跨域嵌入，且浏览器 Cookie 无法直接交给 ESP32；本方案直接调用官方 QR 登录 eapi，登录结果和 Cookie 会直接落在设备上，功能等价且更可靠。
-
-#### 安全说明
-
-- 后台没有登录认证，仅应在可信局域网内使用，**不要**把 80 端口映射到公网。
-- Cookie 只保存在 ESP32 的 NVS 中，网页只显示长度，不显示明文。
-- 二维码有有效期；过期后点击“刷新二维码”。
-
-#### 后台接口
+所有后台路由需要临时口令。POST 请求还需 `X-Player-Request: 1`；请求的 Host 必须是设备地址，带 Origin 时必须同源。
 
 | 方法 | 路径 | 用途 |
 |---|---|---|
 | GET | `/` | 调试后台页面 |
 | GET | `/api/status` | 设备/网络/账号/播放器 JSON |
-| GET | `/login` | 扫码登录页面 |
-| POST | `/api/login/start` | 生成二维码 unikey |
-| GET | `/api/login/status?key=...` | 轮询扫码状态 |
-| GET | `/login/qr.svg?key=...` | 本机生成二维码 SVG |
-| POST | `/api/login/validate` | 验证 Cookie，返回昵称/UID/会员等级/到期时间（不保存） |
-| POST | `/api/login/cookie` | 验证并保存 Cookie，立即刷新账号 |
-| POST | `/api/account/refresh` | 重新拉取账号/歌单/喜欢 |
+| GET | `/login` | Cookie 登录表单 |
+| POST | `/api/login/cookie` | 提交 `text/plain` Cookie，后台验证并同步 |
 
 ---
 
@@ -334,20 +245,18 @@ OLED 会显示热点名、密码和管理地址。
 ### 主页
 
 ```
-我喜欢的音乐
-我的歌单
-每日推荐
-搜索
-正在播放
-设置
+我喜欢   我的歌单
+每日推荐 搜索音乐
+本地音乐 正在播放
+       设备设置
 ```
 
-- 五向开关上下移动，中心/右进入，BACK/左返回。
+- 五向开关上下左右移动焦点，中键进入。
 
 ### 歌曲列表
 
 - 上下选择，中心/右播放，BACK/左返回。
-- 播放时当前歌曲右侧显示播放图标。
+- 底部显示选中项和已加载数量。
 
 ### 正在播放
 
@@ -355,29 +264,31 @@ OLED 会显示热点名、密码和管理地址。
 |---|---|
 | CENTER / PLAY | 暂停 / 继续 |
 | LEFT / RIGHT | 上一首 / 下一首 |
-| PREV / NEXT | 上一首 / 下一首 |
+| NEXT | 下一首 |
 | UP / DOWN | 音量 +/− 5 |
 | FAV | 收藏 / 取消收藏 |
-| BACK | 返回上一页 |
+| BACK | 加载、缓冲或播放页正在解码 ≥96 kHz 时中止并显示暂停；其他情况返回上一页 |
 
-- 标题和歌手过长时自动跑马灯。
-- 顶部显示心形（收藏状态）、当前音质、Wi-Fi 信号。
+- 标题和歌手过长时横向滚动。歌词在区块内换行居中，换行后放不下才横向滚动。第一句歌词在时间点前也显示，空白时间点不会清空歌词。
+- 封面旁显示播放状态与实际采样率/位深（如 `96kHz/24bit`），底部显示进度。
+- 176.4/192 kHz 播放时，播放页只刷新有变化的区域，并降低刷新频率，让音频任务优先。
+- 播放页外的 `PLAY` / `NEXT` 直接控制播放，保持当前页面；`FAV` 无效。用 `BACK` 中止后再按 `PLAY`，从当前曲目的开头重试。
 
 ### 搜索键盘
 
 - 4×10 键盘，方向键移动，中心确认。
-- `SP` 空格，`DL` 删除，`CL` 清空，`OK` 搜索。
-- 支持拼音/英文，例如 `daoxiang`、`zhoujielun`；中文输入法不在本机实现。
+- `SP` 空格，`DEL` 删除，`CLR` 清空，`OK` 搜索。
+- `中` 切换中英文，`拼` 切换全拼与小鹤双拼，`K9` 切换九键。输入 `n`、`ni` 给出单字，输入 `nih`、`nh` 给出词组；英文用单词前缀。首行向上选候选，左右翻页，按中键上屏。
 - 搜索结果中选择歌曲播放；BACK 返回键盘。
 
 ### 设置
 
-- 音质：标准 / 极高 / 无损 / Hi-Res / 母带 jymaster（下一首生效）。
-- 音量：左/右调整。
+- 最高音质：标准 / 极高 / 无损 / 高清环绕 / 超清母带（下一首生效）。
+- 音量与屏幕亮度：左/右调整。
 - 配网：启动配网热点（保存后自动重启）。
 - 刷新资料：重新拉取账号 / 歌单 / 喜欢列表。
-- 退出登录：CENTER 进入确认页，再按 CENTER 永久清除 Cookie；BACK 取消。
-- 关于：IP、账号、固件信息。
+- 退出登录：默认选中左侧「取消」，短按中键关闭。右移选中「确认」后长按中键，整屏渐变为红色后退出登录。
+- 系统信息：IP、账号、SD 卡和固件版本。
 
 ---
 
@@ -392,7 +303,8 @@ main/
   netease.c/.h        网易云 API 封装与 JSON 解析
   netease_crypto.c/.h eapi AES-ECB+MD5、weapi AES-CBC+RSA
   netease_login.c/.h  网易云二维码登录：unikey、轮询、Set-Cookie 提取、Cookie 验证
-  web_server.c/.h     局域网调试后台、状态 API、内嵌扫码登录页、QR SVG
+  web_server.c/.h     限时局域网管理、状态 API、Cookie 登录表单
+  web_access.c/.h     随机口令、同源请求检查、响应安全头
   http_util.c/.h      esp_http_client 封装（Cookie、UA、Referer、重定向、响应头回调）
   audio_player.c/.h   HTTP 流、环形缓冲、FLAC/MP3 解码、I2S、音量
   wifi_manager.c/.h   STA 连接、自动重连、SNTP、AP 配网
@@ -402,7 +314,6 @@ main/
   config_store.c/.h   NVS（Wi-Fi、Cookie、音量、音质）
   board.h             全部引脚定义
   fonts/              自动生成的 6×12 / 8×16 ASCII + 12×12 / 16×16 CJK
-  cookie.txt          嵌入固件的 Cookie
   selftest.c          开发用自测（默认不参与编译）
 tools/gen_fonts.py    字体生成脚本（Windows SimSun + Consolas）
 components/cjson/     内置 cJSON
@@ -426,7 +337,7 @@ eapi 使用固定 AES-128-ECB key + MD5 摘要；weapi 使用两次 AES-128-CBC 
 
 ---
 
-## 9. 已实测
+## 9. 历史版本实测
 
 - Wi-Fi STA 多网络：最多 8 个，最近连接优先；离线网络自动跳过，失败后连接下一个
 - 故障切换实测：伪造离线网络排第 1，自动跳过并连接第 2 个 `CMCC-KMa6`
@@ -450,9 +361,8 @@ eapi 使用固定 AES-128-ECB key + MD5 摘要；weapi 使用两次 AES-128-CBC 
 - 配网网页保存 Wi-Fi 与 Cookie 正常
 - OLED 已检测到 `SSD1306 ready at 0x3C`，显示正常
 - 局域网后台：`GET /api/status` 返回 200，账号、网络、内存、播放器字段正常
-- 扫码登录接口：`POST /api/login/start` 成功生成 unikey
-- 二维码：`GET /login/qr.svg` 返回 6 KB 左右的 SVG
-- 轮询：`GET /api/login/status` 返回 `{"code":801,"ok":true}` 等待扫码
+- 设备扫码页：生成二维码，等待扫码、手机确认，并在过期后支持中键刷新。
+- 局域网 Cookie 表单：提交后从 `/api/status` 获取 `cookie_status`，验证通过变为 `synced`，同时显示已同步的账号。
 - 账号刷新：`POST /api/account/refresh` 返回成功并更新账号状态
 - 803 成功后的 Cookie 保存逻辑已实现，需用手机实际扫码确认完成最终一步
 - 硬件退出登录实测：按键进入设置 → 退出登录 → 确认后 `cookie_len=0`、账号状态为未登录，重启也不会回退到内置 Cookie；随后通过局域网 Cookie 输入恢复账号成功
@@ -465,28 +375,28 @@ eapi 使用固定 AES-128-ECB key + MD5 摘要；weapi 使用两次 AES-128-CBC 
 
 | 现象 | 检查 |
 |---|---|
-| `OLED not found` | SDA/SCL、3.3V、地址 0x3C/0x3D；SH1106 改 `OLED_SH1106` |
-| 屏幕偏移 2 像素 | 模块是 SH1106，改 `main/board.h` |
+| ST7789 黑屏 | 核对固件用的 SCLK（GPIO38 或 GPIO2）、屏供电、CS/DC/RST 和独立背光驱动 |
+| ST7789 花屏或 SD 写入失败 | 检查高速信号的线长和地回路；LCD 可先降到 12 MHz，SD 检查外部上拉及 3.3 V 掉压 |
 | 没有声音 | SCK/MCLK 是否接对；SCK 是否被跳线接地；XSMT 是否为高；FMT 是否接地；DAC 是否共地 |
 | 声音小/失真 | PCM5102A 是线路输出，接耳机功放或有源音箱 |
 | 连不上 Wi-Fi | 仅支持 2.4 GHz；企业认证/网页认证网络不支持；重新配网 |
 | Cookie 失效 | 用配网页面更新 Cookie；无损需要黑胶 VIP |
 | 某首歌失败 | 版权/会员限制，固件会尝试降级音质；仍失败则跳过 |
-| 无法搜索中文 | 本机无中文输入法，用拼音（如 `daoxiang`）或英文 |
+| 无法输入中文候选 | 检查 SD 卡的 `ime/` 词库和键盘的中英文模式 |
 | 播放卡顿 | 检查 2.4 GHz 信号/RSSI；无损 FLAC 需要约 1–2 Mbps 稳定带宽 |
 | 播放速度不对 | 固件已校验 I2S BCLK/采样率，并在每首切换；查看串口 `I2S clock` 和 `audio clock aligned` 日志 |
 | 暂停后仍显示暂停 | 已修复 PLAYER_PAUSED 状态切换；确保固件为最新版本 |
 | 无法滚动长歌单 | 每歌单最多显示 500 首，超出部分未加载 |
-| 打不开局域网后台 | 确认手机/电脑与设备在同一网段；用 OLED 或串口日志中的当前 IP；端口 80 |
-| 扫码后后台无反应 | 保持 `/login` 页面打开以轮询；检查设备能否访问 `music.163.com`；二维码过期后刷新 |
-| 扫码成功但账号未更新 | 后台点“刷新账号资料”，或等几秒自动同步 |
+| 打不开局域网后台 | 在设备上开启「扫码登录」；同一网段访问屏幕所示地址并输入本次口令 |
+| 扫码后设备无反应 | 保持设备停在扫码页并在手机上确认；检查设备能否访问 `music.163.com`；二维码过期后按中键刷新 |
+| 扫码成功但账号未更新 | 等待同步完成，或在设备设置中选择「同步账号」 |
 
 ---
 
 ## 11. 限制与说明
 
 - 只支持顺序播放/上一首/下一首，**不做拖动 seek**（流式 FLAC/MP3 无索引）。
-- 局域网后台是 HTTP 且无认证，请只在可信局域网使用；不要暴露到公网。
+- 局域网后台采用 HTTP 和限时口令，只在可信局域网内使用。
 - 官方网页登录窗口不能直接 iframe 嵌入；本工程使用官方二维码登录接口，在本机生成登录窗口。
 - 歌单一次最多加载 500 首；超出部分不显示。
 - 24-bit 源采用 32-bit I2S 左对齐输出（PCM5102A 32-bit 模式），保留 24 位有效数据；采样率会自动切换 44.1/48/96/192 kHz。
@@ -532,7 +442,7 @@ eapi 使用固定 AES-128-ECB key + MD5 摘要；weapi 使用两次 AES-128-CBC 
 ```text
 status                 查看屏幕/选择/播放器/队列/WiFi/SD/堆/栈
 monitor on [ms]        周期打印状态；monitor off 关闭
-quality <0..4>         0标准 1高 2无损 3Hi-Res 4母带
+quality <0..4>         0标准 1极高 2无损 3高清环绕 4超清母带
 now <song_id> [cover]  复现在线播放页（播放+封面+歌词）
 playidx <index>        播放当前歌曲列表第 index 首
 player pause|resume|stop|volume N|playid ID

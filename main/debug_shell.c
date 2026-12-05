@@ -8,6 +8,7 @@
 #include "config_store.h"
 #include "esp_log.h"
 #include "esp_system.h"
+#include "esp_timer.h"
 #include "esp_heap_caps.h"
 #include "esp_rom_crc.h"
 #include "driver/usb_serial_jtag.h"
@@ -71,7 +72,7 @@ static bool parse_key(const char *name, input_key_t *key)
 
 static void send_key(input_key_t key, input_action_t action)
 {
-    input_event_t ev = {.key = key, .action = action};
+    input_event_t ev = {.key = key, .action = action, .time_ms = esp_timer_get_time() / 1000};
     if (xQueueSend(input_get_queue(), &ev, pdMS_TO_TICKS(20)) != pdPASS) {
         printf("key queue full\r\n");
     }
@@ -341,7 +342,7 @@ static void cmd_sd(void)
 static void cmd_quality(int argc, char **argv)
 {
     if (argc < 2) {
-        printf("usage: quality <0..4> (0 standard, 1 high, 2 lossless, 3 hires, 4 jymaster)\r\n");
+        printf("usage: quality <0..4> (0 standard, 1 exhigh, 2 lossless, 3 jyeffect, 4 jymaster)\r\n");
         return;
     }
     app_debug_cmd_t c = {.type = APP_DBG_QUALITY, .index = atoi(argv[1])};
@@ -620,7 +621,7 @@ static void cmd_help(void)
     printf("\r\n=== serial debug ===\r\n");
     printf("status                 app/player/wifi/sd/memory snapshot\r\n");
     printf("monitor on|off [ms]    periodic status to serial\r\n");
-    printf("quality <0..4>         standard/high/lossless/hires/jymaster\r\n");
+    printf("quality <0..4>         standard/exhigh/lossless/jyeffect/jymaster\r\n");
     printf("key  <name> [tap|press|release|repeat|hold] [ms]\r\n");
     printf("keys <k1> <k2> ...      tap several keys\r\n");
     printf("screen <name>          force screen\r\n");

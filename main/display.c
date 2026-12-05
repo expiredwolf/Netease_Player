@@ -7,10 +7,8 @@
 #include "driver/ledc.h"
 #include "driver/spi_master.h"
 #include "esp_check.h"
-#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "lvgl.h"
-#include <string.h>
 
 static const char *TAG = "display";
 
@@ -18,39 +16,6 @@ static esp_lcd_panel_io_handle_t s_io;
 static esp_lcd_panel_handle_t s_panel;
 static lv_display_t *s_disp;
 static bool s_ready;
-
-/* Motion blur: blend the new full-frame buffer with the previous frame.
- * Static content converges immediately; scrolling text/animations get a
- * short trail that makes 30 fps movement look smoother. */
-static uint16_t *s_blur_prev;
-static size_t s_blur_pixels;
-
-void lvgl_port_motion_blur(uint16_t *buf, size_t pixels)
-{
-    if (!buf || pixels == 0) return;
-    if (!s_blur_prev || s_blur_pixels != pixels) {
-        uint16_t *p = heap_caps_malloc(pixels * sizeof(uint16_t),
-                                       MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-        if (!p) return;
-        if (s_blur_prev) heap_caps_free(s_blur_prev);
-        s_blur_prev = p;
-        s_blur_pixels = pixels;
-        memcpy(s_blur_prev, buf, pixels * sizeof(uint16_t));
-        return;
-    }
-    /* 81% new frame + 19% previous frame. */
-    const int A = 208;
-    for (size_t i = 0; i < pixels; i++) {
-        uint16_t n = buf[i];
-        uint16_t p = s_blur_prev[i];
-        int r = ((((n >> 11) & 0x1F) * A + ((p >> 11) & 0x1F) * (256 - A)) >> 8);
-        int g = ((((n >> 5) & 0x3F) * A + ((p >> 5) & 0x3F) * (256 - A)) >> 8);
-        int b = (((n & 0x1F) * A + (p & 0x1F) * (256 - A)) >> 8);
-        uint16_t v = (uint16_t)((r << 11) | (g << 5) | b);
-        buf[i] = v;
-        s_blur_prev[i] = v;
-    }
-}
 
 static void backlight_init(void)
 {
@@ -90,9 +55,9 @@ esp_err_t display_init(void)
 {
     if (s_ready) return ESP_OK;
 
-    ESP_LOGI(TAG, "ST7789 240x240: SCLK=%d MOSI=%d CS=%d DC=%d RST=%d BL=%d",
-             PIN_LCD_SCLK, PIN_LCD_MOSI, PIN_LCD_CS, PIN_LCD_DC,
-             PIN_LCD_RST, PIN_LCD_BL);
+    ESP_LOGI(TAG, "ST7789 240x240: SPI request %d MHz, SCLK=%d MOSI=%d CS=%d DC=%d RST=%d BL=%d",
+             NETEASE_LCD_SPI_MHZ, PIN_LCD_SCLK, PIN_LCD_MOSI, PIN_LCD_CS,
+             PIN_LCD_DC, PIN_LCD_RST, PIN_LCD_BL);
 
     backlight_init();
     display_set_backlight(0);

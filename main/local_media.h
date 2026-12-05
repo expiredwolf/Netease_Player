@@ -1,5 +1,6 @@
 #include <stdint.h>
 #include <stdbool.h>
+#include <stddef.h>
 #include "esp_err.h"
 
 #pragma once
@@ -17,10 +18,14 @@ typedef struct {
 
 int local_media_scan(local_file_t **out);
 void local_media_free(local_file_t *list);
-void local_media_make_lrc_path(const char *audio_path, char *out, size_t out_len);
 
-/* Embedded metadata helpers.  The cover is written to /sdcard/cache and the
- * returned path can be handed to cover_cache_set_file().  Lyrics are returned
- * as a heap-allocated UTF-8 string owned by the caller. */
-bool local_media_extract_cover(const char *audio_path, char *out_path, size_t out_cap);
-bool local_media_load_lyrics(const char *audio_path, char **out, size_t *out_len);
+typedef struct {
+    char *lyrics;
+    uint8_t *cover;
+    size_t cover_len;
+} local_metadata_t;
+
+/* Call with the SD volume acquired. The caller owns the returned lyrics
+ * and artwork buffers. */
+void local_media_load_metadata(const char *path, local_metadata_t *out,
+                               bool (*cancel)(void *), void *cancel_user);

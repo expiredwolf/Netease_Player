@@ -1,6 +1,4 @@
 #include "lyrics.h"
-#include "netease.h"
-#include "board.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
@@ -11,11 +9,12 @@
 #include <ctype.h>
 
 static const char *TAG = "lyrics";
+#define MAX_LINES 800
 
 typedef struct {
     uint32_t start_ms;
-    uint32_t dur_ms;
-    char text[256];
+    uint16_t order;
+    char text[LYRIC_LINE_MAX];
     uint16_t word_off[64];   /* byte offset in text */
     uint32_t word_ms[64];    /* absolute start time */
     uint8_t word_count;
@@ -23,6 +22,7 @@ typedef struct {
 
 static lyric_line_t *s_lines;
 static int s_count;
+static int s_capacity;
 static SemaphoreHandle_t s_lock;
 static bool s_lock_init;
 
@@ -45,7 +45,34 @@ static int cmp_line(const void *a, const void *b)
     const lyric_line_t *x = a, *y = b;
     if (x->start_ms < y->start_ms) return -1;
     if (x->start_ms > y->start_ms) return 1;
+    return (int)x->order - (int)y->order;
+}
+
+static size_t space_len(const char *p)
+{
+    if (isspace((unsigned char)*p)) return 1;
+    if (strncmp(p, "\xe3\x80\x80", 3) == 0 || strncmp(p, "\xef\xbb\xbf", 3) == 0) return 3;
+    if (strncmp(p, "\xc2\xa0", 2) == 0) return 2;
     return 0;
+}
+
+static const char *skip_space(const char *p)
+{
+    size_t n;
+    while ((n = space_len(p)) != 0) p += n;
+    return p;
+}
+
+static size_t trim_end(char *s)
+{
+    char *end = s;
+    for (char *p = s; *p;) {
+        size_t space = space_len(p);
+        if (space) p += space;
+        else end = ++p;
+    }
+    *end = 0;
+    return end - s;
 }
 
 /* Return the start of an inline translation marker such as
@@ -56,19 +83,20 @@ static const char *translation_marker(const char *s)
     static const char *keys[] = {
         "翻译", "翻譯", "译文", "譯文", "译", "譯", "Translation", "translation"
     };
+    const char *marker = NULL;
     for (size_t k = 0; k < sizeof(keys) / sizeof(keys[0]); k++) {
         const char *p = s;
         size_t kl = strlen(keys[k]);
         while ((p = strstr(p, keys[k])) != NULL) {
-            const char *q = p + kl;
-            while (*q == ' ' || *q == '\t') q++;
-            if (*q == ':' ||
-                (q[0] == '\xEF' && q[1] == '\xBC' && q[2] == '\x9A'))
-                return p;   /* ASCII : or full-width ： */
+            const char *q = skip_space(p + kl);
+            if (*q == ':' || strncmp(q, "：", 3) == 0) {
+                if (!marker || p < marker) marker = p;
+                break;
+            }
             p += kl;
         }
     }
-    return NULL;
+    return marker;
 }
 
 static void strip_translation(char *s)
@@ -80,19 +108,16 @@ static void strip_translation(char *s)
     s[n] = 0;
     /* Drop whitespace/dashes and the opening bracket that belongs to the
      * translation.  Handle both ASCII "(" and the full-width forms. */
-    for (;;) {
-        while (n > 0 && (s[n - 1] == ' ' || s[n - 1] == '\t' ||
-                         s[n - 1] == '\r' || s[n - 1] == '-'))
-            s[--n] = 0;
+    while ((n = trim_end(s)) > 0) {
         size_t br = 0;
         if (n >= 3 &&
-            (memcmp(s + n - 3, "\xEF\xBC\x88", 3) == 0 || /* （ */
-             memcmp(s + n - 3, "\xE3\x80\x90", 3) == 0 || /* 【 */
-             memcmp(s + n - 3, "\xE3\x80\x94", 3) == 0 || /* 〔 */
-             memcmp(s + n - 3, "\xE3\x80\x8A", 3) == 0))  /* 《 */
+            (memcmp(s + n - 3, "（", 3) == 0 ||
+             memcmp(s + n - 3, "［", 3) == 0 ||
+             memcmp(s + n - 3, "【", 3) == 0 ||
+             memcmp(s + n - 3, "〔", 3) == 0 ||
+             memcmp(s + n - 3, "《", 3) == 0))
             br = 3;
-        else if (n >= 1 && (s[n - 1] == '(' || s[n - 1] == '[' ||
-                            s[n - 1] == '{'))
+        else if (strchr("([{-", s[n - 1]))
             br = 1;
         if (!br) break;
         n -= br;
@@ -100,38 +125,62 @@ static void strip_translation(char *s)
     }
 }
 
-static lyric_line_t *add_line(uint32_t start, uint32_t dur, const char *text)
+static size_t text_bytes(const char *text, size_t capacity)
 {
-    if (!text || !text[0]) return NULL;
-    if (s_count >= 800) return NULL;
-    if (s_count > 0 && s_lines[s_count - 1].start_ms == start)
-        return NULL;   /* second line at the same timestamp is a translation */
-    char cleaned[256];
-    snprintf(cleaned, sizeof(cleaned), "%s", text);
+    size_t n = strnlen(text, capacity);
+    while (n > 0 && ((unsigned char)text[n] & 0xc0) == 0x80) n--;
+    return n;
+}
+
+static lyric_line_t *add_line(uint32_t start, const char *text)
+{
+    if (s_count == MAX_LINES) return NULL;
+    text = skip_space(text);
+    if (!*text) return NULL;
+    char cleaned[LYRIC_LINE_MAX];
+    size_t len = text_bytes(text, sizeof(cleaned) - 1);
+    memcpy(cleaned, text, len);
+    cleaned[len] = 0;
     strip_translation(cleaned);
-    if (!cleaned[0]) return NULL;
-    lyric_line_t *n = heap_caps_realloc(s_lines, (s_count + 1) * sizeof(*s_lines),
-                                        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (!n) return NULL;
-    s_lines = n;
-    lyric_line_t *l = &s_lines[s_count++];
+    len = trim_end(cleaned);
+    if (!len) return NULL;
+    if (s_count == s_capacity) {
+        int cap = s_capacity ? s_capacity * 2 : 32;
+        if (cap > MAX_LINES) cap = MAX_LINES;
+        lyric_line_t *lines = heap_caps_realloc(s_lines, cap * sizeof(*s_lines),
+                                               MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (!lines) return NULL;
+        s_lines = lines;
+        s_capacity = cap;
+    }
+    lyric_line_t *l = &s_lines[s_count];
     memset(l, 0, sizeof(*l));
     l->start_ms = start;
-    l->dur_ms = dur;
-    snprintf(l->text, sizeof(l->text), "%s", cleaned);
+    l->order = s_count++;
+    memcpy(l->text, cleaned, len + 1);
     return l;
 }
 
-static uint32_t parse_time(const char *p)
+static const char *parse_time(const char *p, uint32_t *time)
 {
-    /* mm:ss.xx or mm:ss.xxx */
-    int mm = 0, ss = 0, ms = 0;
-    if (sscanf(p, "%d:%d.%d", &mm, &ss, &ms) == 3) {
-        if (ms < 10) ms *= 100;
-        else if (ms < 100) ms *= 10;
-        return (uint32_t)mm * 60000 + (uint32_t)ss * 1000 + (uint32_t)ms;
+    if (*p++ != '[' || !isdigit((unsigned char)*p)) return NULL;
+    char *end;
+    unsigned long min = strtoul(p, &end, 10);
+    if (*end != ':' || !isdigit((unsigned char)end[1]) || min > UINT32_MAX / 60000) return NULL;
+    unsigned long sec = strtoul(end + 1, &end, 10);
+    if (sec >= 60) return NULL;
+    unsigned ms = 0;
+    if (*end == '.') {
+        end++;
+        if (!isdigit((unsigned char)*end)) return NULL;
+        for (int place = 100; isdigit((unsigned char)*end); end++, place /= 10) {
+            ms += (*end - '0') * place;
+        }
     }
-    return 0;
+    uint64_t total = (uint64_t)min * 60000 + sec * 1000 + ms;
+    if (*end != ']' || total > UINT32_MAX) return NULL;
+    *time = (uint32_t)total;
+    return end + 1;
 }
 
 static void parse_lrc(const char *raw)
@@ -142,16 +191,14 @@ static void parse_lrc(const char *raw)
     strcpy(copy, raw);
     char *save = NULL;
     for (char *line = strtok_r(copy, "\r\n", &save); line; line = strtok_r(NULL, "\r\n", &save)) {
-        char *p = line;
-        while (*p == '[') {
-            char *end = strchr(p, ']');
-            if (!end) break;
-            if (!isdigit((unsigned char)p[1])) break;  /* [ar:], [ti:] etc. */
-            uint32_t t = parse_time(p + 1);
-            char *txt = end + 1;
-            while (*txt == ' ') txt++;
-            if (*txt) add_line(t, 0, txt);
-            p = end + 1;
+        const char *first = skip_space(line);
+        const char *text = first;
+        const char *after;
+        uint32_t time;
+        while ((after = parse_time(text, &time)) != NULL) text = after;
+        for (const char *tag = first; tag < text;) {
+            tag = parse_time(tag, &time);
+            add_line(time, text);
         }
     }
     heap_caps_free(copy);
@@ -165,6 +212,7 @@ static void parse_yrc(const char *raw)
     strcpy(copy, raw);
     char *save = NULL;
     for (char *line = strtok_r(copy, "\r\n", &save); line; line = strtok_r(NULL, "\r\n", &save)) {
+        line = (char *)skip_space(line);
         if (line[0] != '[') continue;
         unsigned start = 0, dur = 0;
         if (sscanf(line, "[%u,%u]", &start, &dur) != 2) continue;
@@ -174,7 +222,6 @@ static void parse_yrc(const char *raw)
         lyric_line_t tmp;
         memset(&tmp, 0, sizeof(tmp));
         tmp.start_ms = start;
-        tmp.dur_ms = dur;
         while (*p == '(') {
             unsigned ws = 0, wd = 0, flag = 0;
             int n = sscanf(p, "(%u,%u,%u)", &ws, &wd, &flag);
@@ -183,25 +230,31 @@ static void parse_yrc(const char *raw)
             if (!close) break;
             p = close + 1;
             char *next = strchr(p, '(');
+            while (next && !isdigit((unsigned char)next[1])) next = strchr(next + 1, '(');
             size_t len = next ? (size_t)(next - p) : strlen(p);
-            if (tmp.word_count < 64 && len) {
-                size_t off = strlen(tmp.text);
-                if (off + len >= sizeof(tmp.text) - 1) len = sizeof(tmp.text) - 1 - off;
-                memcpy(tmp.text + off, p, len);
-                tmp.text[off + len] = 0;
+            size_t off = strlen(tmp.text);
+            size_t room = sizeof(tmp.text) - 1 - off;
+            size_t copied = len <= room ? len : text_bytes(p, room);
+            memcpy(tmp.text + off, p, copied);
+            tmp.text[off + copied] = 0;
+            if (tmp.word_count < 64 && copied) {
                 tmp.word_off[tmp.word_count] = (uint16_t)off;
                 tmp.word_ms[tmp.word_count] = ws;
                 tmp.word_count++;
             }
-            p += len;
-            if (!next) break;
+            if (!next || copied < len) break;
+            p = next;
         }
         if (tmp.text[0]) {
-            lyric_line_t *dst = add_line(tmp.start_ms, tmp.dur_ms, tmp.text);
+            const size_t leading = skip_space(tmp.text) - tmp.text;
+            lyric_line_t *dst = add_line(tmp.start_ms, tmp.text);
             if (dst) {
-                memcpy(dst->word_off, tmp.word_off, sizeof(dst->word_off));
-                memcpy(dst->word_ms, tmp.word_ms, sizeof(dst->word_ms));
-                dst->word_count = tmp.word_count;
+                size_t len = strlen(dst->text);
+                for (int i = 0; i < tmp.word_count && tmp.word_off[i] < len + leading; i++) {
+                    dst->word_off[i] = tmp.word_off[i] > leading ? tmp.word_off[i] - leading : 0;
+                    dst->word_ms[i] = tmp.word_ms[i];
+                    dst->word_count++;
+                }
             }
         }
     }
@@ -210,33 +263,45 @@ static void parse_yrc(const char *raw)
 
 static void sort_lines(void)
 {
-    if (s_count > 1) qsort(s_lines, s_count, sizeof(*s_lines), cmp_line);
+    if (s_count <= 1) return;
+    qsort(s_lines, s_count, sizeof(*s_lines), cmp_line);
+    /* The earliest entry in the file wins when the same timestamp has a
+     * second line (translation), even when translations are appended later. */
+    int count = 1;
+    for (int i = 1; i < s_count; i++) {
+        if (s_lines[i].start_ms == s_lines[count - 1].start_ms) continue;
+        if (i != count) s_lines[count] = s_lines[i];
+        count++;
+    }
+    s_count = count;
+}
+
+static void clear_lines(void)
+{
+    heap_caps_free(s_lines);
+    s_lines = NULL;
+    s_count = 0;
+    s_capacity = 0;
 }
 
 void lyrics_clear(void)
 {
     lock();
-    if (s_lines) heap_caps_free(s_lines);
-    s_lines = NULL;
-    s_count = 0;
+    clear_lines();
     unlock();
 }
 
-esp_err_t lyrics_load_online(int64_t song_id)
+esp_err_t lyrics_load_remote(const char *lrc, const char *yrc)
 {
-    ne_lyric_t lyr;
-    if (ne_fetch_lyric(song_id, &lyr) != ESP_OK) return ESP_FAIL;
     lock();
-    if (s_lines) heap_caps_free(s_lines);
-    s_lines = NULL;
-    s_count = 0;
-    if (lyr.yrc && lyr.yrc[0]) parse_yrc(lyr.yrc);
-    else if (lyr.lrc && lyr.lrc[0]) parse_lrc(lyr.lrc);
+    clear_lines();
+    if (yrc && yrc[0]) parse_yrc(yrc);
+    if (s_count == 0 && lrc && lrc[0]) parse_lrc(lrc);
     sort_lines();
-    ESP_LOGI(TAG, "loaded %d lyric lines%s", s_count, lyr.yrc ? " (word)" : "");
+    int count = s_count;
     unlock();
-    ne_lyric_free(&lyr);
-    return s_count ? ESP_OK : ESP_ERR_NOT_FOUND;
+    ESP_LOGI(TAG, "loaded %d lyric lines", count);
+    return count ? ESP_OK : ESP_ERR_NOT_FOUND;
 }
 
 esp_err_t lyrics_load_file(const char *path)
@@ -253,22 +318,20 @@ esp_err_t lyrics_load_file(const char *path)
     fclose(f);
     buf[got] = 0;
     lock();
-    if (s_lines) heap_caps_free(s_lines);
-    s_lines = NULL;
-    s_count = 0;
+    clear_lines();
     parse_lrc(buf);
     sort_lines();
+    int count = s_count;
     unlock();
     heap_caps_free(buf);
-    return s_count ? ESP_OK : ESP_ERR_NOT_FOUND;
+    return count ? ESP_OK : ESP_ERR_NOT_FOUND;
 }
 
 static bool has_timed_line(const char *text)
 {
-    for (const char *p = text; p && *p; p++) {
-        if (*p == '[' && isdigit((unsigned char)p[1]) && p[2] &&
-            isdigit((unsigned char)p[2]))
-            return true;
+    for (const char *p = text; (p = strchr(p, '[')) != NULL; p++) {
+        uint32_t time;
+        if (parse_time(p, &time)) return true;
     }
     return false;
 }
@@ -282,35 +345,24 @@ static void parse_plain(const char *raw, uint32_t duration_ms)
     if (!copy) return;
     strcpy(copy, raw);
 
-    int lines = 0;
     char *save = NULL;
     for (char *p = strtok_r(copy, "\r\n", &save); p; p = strtok_r(NULL, "\r\n", &save)) {
-        while (*p == ' ' || *p == '\t') p++;
-        if (*p && *p != '[') lines++;
-    }
-    if (lines <= 0) { heap_caps_free(copy); return; }
-
-    uint32_t usable = duration_ms > 6000 ? duration_ms - 4000 : 176000;
-    uint32_t step = usable / (uint32_t)lines;
-    if (step < 1200) step = 1200;
-    save = NULL;
-    int i = 0;
-    for (char *p = strtok_r(copy, "\r\n", &save); p; p = strtok_r(NULL, "\r\n", &save)) {
-        while (*p == ' ' || *p == '\t') p++;
-        if (!*p || *p == '[') continue;
-        add_line(2000 + (uint32_t)i * step, 0, p);
-        i++;
+        const char *text = skip_space(p);
+        if (*text != '[') add_line(0, text);
     }
     heap_caps_free(copy);
+    if (!s_count) return;
+    uint32_t usable = duration_ms > 6000 ? duration_ms - 4000 : 176000;
+    uint32_t step = usable / (uint32_t)s_count;
+    if (step < 1200) step = 1200;
+    for (int i = 0; i < s_count; i++) s_lines[i].start_ms = 2000 + (uint32_t)i * step;
 }
 
 esp_err_t lyrics_load_text(const char *text, uint32_t duration_ms)
 {
     if (!text || !text[0]) return ESP_ERR_INVALID_ARG;
     lock();
-    if (s_lines) heap_caps_free(s_lines);
-    s_lines = NULL;
-    s_count = 0;
+    clear_lines();
     if (has_timed_line(text)) parse_lrc(text);
     else parse_plain(text, duration_ms);
     sort_lines();

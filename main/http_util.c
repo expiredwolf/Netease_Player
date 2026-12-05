@@ -3,6 +3,9 @@
 #include "esp_crt_bundle.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
+#include "esp_timer.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
@@ -20,17 +23,18 @@ typedef struct {
     size_t len;
     size_t cap;
     size_t max;
-    bool failed;
+    esp_err_t error;
     http_header_cb_t header_cb;
     void *header_user;
 } accum_t;
 
 static bool ensure_cap(accum_t *a, size_t need)
 {
-    if (a->len + need + 1 <= a->cap) return true;
-    size_t cap = a->cap ? a->cap : 16384;
-    while (cap < a->len + need + 1) cap *= 2;
-    if (cap > a->max) cap = a->max > a->len + need ? a->max : a->len + need + 1;
+    size_t required = a->len + need + 1;
+    if (required <= a->cap) return true;
+    size_t cap = a->cap ? a->cap : 1024;
+    while (cap < required && cap <= a->max / 2) cap *= 2;
+    if (cap < required || cap > a->max) cap = a->max;
     char *nb = heap_caps_realloc(a->buf, cap, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (!nb) return false;
     a->buf = nb;
@@ -44,14 +48,15 @@ static esp_err_t event_handler(esp_http_client_event_t *ev)
     if (!a) return ESP_OK;
     if (ev->event_id == HTTP_EVENT_ON_DATA) {
         if (!ev->data || ev->data_len <= 0) return ESP_OK;
-        if (a->len + (size_t)ev->data_len + 1 > a->max) {
+        if (a->error != ESP_OK) return a->error;
+        if ((size_t)ev->data_len >= a->max - a->len) {
             ESP_LOGW(TAG, "response exceeds %u bytes", (unsigned)a->max);
-            a->failed = true;
-            return ESP_FAIL;
+            a->error = ESP_ERR_INVALID_SIZE;
+            return a->error;
         }
         if (!ensure_cap(a, (size_t)ev->data_len)) {
-            a->failed = true;
-            return ESP_FAIL;
+            a->error = ESP_ERR_NO_MEM;
+            return a->error;
         }
         memcpy(a->buf + a->len, ev->data, ev->data_len);
         a->len += ev->data_len;
@@ -60,8 +65,6 @@ static esp_err_t event_handler(esp_http_client_event_t *ev)
         if (a->header_cb && ev->header_key && ev->header_value) {
             a->header_cb(ev->header_key, ev->header_value, a->header_user);
         }
-    } else if (ev->event_id == HTTP_EVENT_ERROR) {
-        a->failed = true;
     }
     return ESP_OK;
 }
@@ -72,27 +75,35 @@ esp_err_t http_request(const char *url, const char *body, const char *content_ty
     return http_request_ex(url, body, content_type, cookie, resp, max_bytes, NULL, NULL);
 }
 
-esp_err_t http_request_ex(const char *url, const char *body, const char *content_type,
-                          const char *cookie, http_response_t *resp, size_t max_bytes,
-                          http_header_cb_t header_cb, void *header_user)
+static esp_err_t request(const char *url, const char *body, const char *content_type,
+                         const char *cookie, http_response_t *resp, size_t max_bytes,
+                         http_header_cb_t header_cb, void *header_user,
+                         http_cancel_cb_t cancel, void *cancel_user)
 {
-    if (!url || !resp) return ESP_ERR_INVALID_ARG;
+    if (!resp) return ESP_ERR_INVALID_ARG;
     memset(resp, 0, sizeof(*resp));
     resp->status = -1;
+    if (!url) return ESP_ERR_INVALID_ARG;
+    if (cancel && cancel(cancel_user)) return ESP_ERR_INVALID_STATE;
+    bool netease = strncmp(url, "https://music.163.com/", sizeof("https://music.163.com/") - 1) == 0 ||
+                   strncmp(url, "https://interface3.music.163.com/",
+                           sizeof("https://interface3.music.163.com/") - 1) == 0;
+    bool has_cookie = cookie && cookie[0];
+    if (has_cookie && !netease) return ESP_ERR_INVALID_ARG;
     accum_t a = {
         .max = max_bytes ? max_bytes : 256 * 1024,
         .header_cb = header_cb,
         .header_user = header_user,
     };
-    if (!ensure_cap(&a, 1)) return ESP_ERR_NO_MEM;
+    if (!ensure_cap(&a, 0)) return ESP_ERR_NO_MEM;
     a.buf[0] = 0;
 
-    bool netease = strstr(url, "music.163.com") != NULL;
     esp_http_client_config_t cfg = {
         .url = url,
         .event_handler = event_handler,
         .user_data = &a,
-        .timeout_ms = 25000,
+        .timeout_ms = cancel || header_cb || strstr(url, "/eapi/login/") ? 6000 : 25000,
+        .is_async = cancel && strncmp(url, "https://", 8) == 0,
         .buffer_size = 16384,
         /* NetEase requests carry an ~864-byte Cookie plus UA/Referer/body
          * headers; 1 KB made esp_http_client split and warn on every call. */
@@ -100,7 +111,7 @@ esp_err_t http_request_ex(const char *url, const char *body, const char *content
         .crt_bundle_attach = netease ? NULL : esp_crt_bundle_attach,
         .cert_pem = netease ? music_chain_pem_start : NULL,
         .cert_len = netease ? (size_t)(music_chain_pem_end - music_chain_pem_start) : 0,
-        .disable_auto_redirect = false,
+        .disable_auto_redirect = netease,
         .max_redirection_count = 5,
         .keep_alive_enable = false,
     };
@@ -111,7 +122,7 @@ esp_err_t http_request_ex(const char *url, const char *body, const char *content
     }
     esp_http_client_set_header(client, "User-Agent", UA);
     esp_http_client_set_header(client, "Referer", "https://music.163.com/");
-    if (cookie && cookie[0]) esp_http_client_set_header(client, "Cookie", cookie);
+    if (has_cookie) esp_http_client_set_header(client, "Cookie", cookie);
     if (body) {
         esp_http_client_set_method(client, HTTP_METHOD_POST);
         esp_http_client_set_header(client, "Content-Type",
@@ -121,25 +132,52 @@ esp_err_t http_request_ex(const char *url, const char *body, const char *content
         esp_http_client_set_method(client, HTTP_METHOD_GET);
     }
 
-    esp_err_t err = esp_http_client_perform(client);
+    esp_err_t err;
+    int64_t deadline = esp_timer_get_time() + cfg.timeout_ms * 1000LL;
+    for (;;) {
+        if (cancel && cancel(cancel_user)) {
+            err = ESP_ERR_INVALID_STATE;
+            break;
+        }
+        err = esp_http_client_perform(client);
+        if (!cfg.is_async || err != ESP_ERR_HTTP_EAGAIN) break;
+        if (esp_timer_get_time() >= deadline) {
+            err = ESP_ERR_TIMEOUT;
+            break;
+        }
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
     resp->status = esp_http_client_get_status_code(client);
+    if (a.error != ESP_OK) err = a.error;
+    if (err == ESP_OK && !esp_http_client_is_complete_data_received(client)) {
+        err = ESP_ERR_INVALID_RESPONSE;
+    }
     resp->err = err;
-    if (a.failed && a.len == 0) {
-        heap_caps_free(a.buf);
-        a.buf = NULL;
-    }
-    if (!a.buf) {
-        a.buf = heap_caps_malloc(1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-        if (!a.buf) a.buf = malloc(1);
-        if (a.buf) a.buf[0] = 0;
-    }
-    resp->data = a.buf;
-    resp->len = a.len;
     if (err != ESP_OK) {
-        ESP_LOGW(TAG, "request failed (%s): %s", esp_err_to_name(err), url);
+        heap_caps_free(a.buf);
+        if (!cancel || !cancel(cancel_user)) {
+            ESP_LOGW(TAG, "request failed (%s), HTTP %d", esp_err_to_name(err), resp->status);
+        }
+    } else {
+        resp->data = a.buf;
+        resp->len = a.len;
     }
     esp_http_client_cleanup(client);
     return err;
+}
+
+esp_err_t http_request_ex(const char *url, const char *body, const char *content_type,
+                          const char *cookie, http_response_t *resp, size_t max_bytes,
+                          http_header_cb_t header_cb, void *header_user)
+{
+    return request(url, body, content_type, cookie, resp, max_bytes, header_cb, header_user, NULL, NULL);
+}
+
+esp_err_t http_request_cancelable(const char *url, const char *body, const char *content_type,
+                                 const char *cookie, http_response_t *resp, size_t max_bytes,
+                                 http_cancel_cb_t cancel, void *cancel_user)
+{
+    return request(url, body, content_type, cookie, resp, max_bytes, NULL, NULL, cancel, cancel_user);
 }
 
 void http_response_free(http_response_t *resp)

@@ -1,7 +1,9 @@
 #include <stdint.h>
 #include <stdbool.h>
 #include "netease.h"
+#include "netease_login.h"
 #include "local_media.h"
+#include "web_server.h"
 
 #pragma once
 
@@ -15,6 +17,7 @@ typedef enum {
     SCR_INFO,
     SCR_PORTAL,
     SCR_LOCAL,
+    SCR_WEB,
 } screen_t;
 
 typedef enum {
@@ -28,6 +31,21 @@ typedef enum {
     HOME_COUNT,
 } home_item_t;
 
+typedef enum {
+    SET_QUALITY = 0,
+    SET_VOLUME,
+    SET_BRIGHTNESS,
+    SET_WIFI,
+    SET_WEB,
+    SET_ACCOUNT,
+    SET_DOWNLOAD,
+    SET_LOGOUT,
+    SET_INFO,
+    SET_COUNT,
+} setting_item_t;
+
+#define LIST_VISIBLE 6
+#define PLAYER_VERSION "3.2"
 #define COLOR_TEST_COUNT 8
 
 typedef struct {
@@ -41,7 +59,7 @@ typedef struct {
     int tr_sel, tr_top;
     int set_sel, set_top;
     int kb_row, kb_col;
-    char query[40];
+    char query[64];
 
     ne_playlist_t *playlists;
     int n_playlists;
@@ -67,6 +85,7 @@ typedef struct {
 
     int quality;
     int volume;
+    int brightness;
 
     bool loading;
     char loading_text[32];
@@ -76,6 +95,7 @@ typedef struct {
     int64_t toast_until_ms;
     bool vol_overlay;
     bool logout_confirm;
+    bool logout_selected;
     int logout_hold_pct;
     int64_t logout_hold_start;
     int64_t vol_until_ms;
@@ -88,6 +108,7 @@ typedef struct {
     uint32_t tick;
     bool dirty;
     bool meta_pending;
+    bool meta_cover_pending;
     int64_t meta_due_ms;
     bool portal;
     bool otg_prompt;
@@ -96,6 +117,10 @@ typedef struct {
     int otg_sel;
     char portal_ssid[33];
     char portal_pass[16];
+    char web_code[WEB_CODE_SIZE];
+    int64_t web_until_ms;
+    char web_qr_key[NE_QR_KEY_SIZE];
+    int web_qr_status;
 } app_state_t;
 
 
@@ -116,6 +141,7 @@ typedef enum {
     APP_DBG_OTG_STOP,
     APP_DBG_OTG_PROMPT,
     APP_DBG_COLOR_TEST,
+    APP_DBG_STATUS,
 } app_debug_cmd_type_t;
 
 typedef struct {

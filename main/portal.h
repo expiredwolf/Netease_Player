@@ -2,5 +2,5 @@
 
 #pragma once
 
-esp_err_t portal_start(const char *ap_ssid, const char *ap_pass);
+esp_err_t portal_start(const char *ap_ssid);
 void portal_stop(void);

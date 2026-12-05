@@ -1,110 +1,136 @@
 #include "cover_cache.h"
 #include "board.h"
 #include "http_util.h"
-#include "sd_card.h"
 #include "esp_log.h"
-#include "sys/stat.h"
+#include "esp_heap_caps.h"
+#include "esp_timer.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "libs/tjpgd/tjpgd.h"
 #include <stdio.h>
 #include <string.h>
 
 static const char *TAG = "cover";
-static char s_path[640];
-static uint32_t s_seq;
+static cover_image_t s_image;
+static unsigned s_generation;
 
-static void drop_old_cache(void)
+esp_err_t cover_cache_fetch(const char *url, http_response_t *image)
 {
-    if (s_path[0] && strstr(s_path, "/cache/cover_") != NULL) remove(s_path);
-    s_path[0] = 0;
+    if (!url || !url[0]) return ESP_ERR_INVALID_ARG;
+    char full[TRACK_COVER_LEN + 24];
+    int n = snprintf(full, sizeof(full), "%s%cparam=120y120", url, strchr(url, '?') ? '&' : '?');
+    if (n < 0 || n >= sizeof(full)) return ESP_ERR_INVALID_SIZE;
+    esp_err_t err = http_request(full, NULL, NULL, NULL, image, 512 * 1024);
+    return err == ESP_OK && image->status != 200 ? ESP_ERR_INVALID_RESPONSE : err;
 }
 
-static void make_cache_dir(void)
+typedef struct {
+    const uint8_t *data;
+    size_t len, read;
+    uint8_t *rgb;
+    int w, h, src_w, src_h;
+    int64_t yield_at;
+    http_cancel_cb_t cancel;
+    void *cancel_user;
+} jpeg_decode_t;
+
+static size_t read_jpeg(JDEC *jd, uint8_t *buf, size_t n)
 {
-    mkdir(SD_MOUNT_POINT "/cache", 0775);
+    jpeg_decode_t *ctx = jd->device;
+    size_t avail = ctx->len - ctx->read;
+    if (n > avail) n = avail;
+    if (buf) memcpy(buf, ctx->data + ctx->read, n);
+    ctx->read += n;
+    return n;
 }
 
-const char *cover_cache_fetch(const char *url)
+static int copy_jpeg_block(JDEC *jd, void *bitmap, JRECT *rect)
 {
-    drop_old_cache();
-    if (!url || !url[0] || !sd_card_is_mounted()) return NULL;
-    make_cache_dir();
-
-    char candidates[2][896];
-    int n = 0;
-    if (strncmp(url, "https://", 8) == 0 && strstr(url, "music.126.net")) {
-        snprintf(candidates[n++], sizeof(candidates[0]), "http://%s", url + 8);
-        snprintf(candidates[n++], sizeof(candidates[0]), "%s", url);
-    } else {
-        snprintf(candidates[n++], sizeof(candidates[0]), "%s", url);
+    jpeg_decode_t *ctx = jd->device;
+    int64_t now = esp_timer_get_time();
+    if (now >= ctx->yield_at) {
+        if (ctx->cancel && ctx->cancel(ctx->cancel_user)) return 0;
+        vTaskDelay(1);
+        ctx->yield_at = now + 10000;
     }
-
-    http_response_t r;
-    bool got = false;
-    for (int i = 0; i < n && !got; i++) {
-        const char *base = candidates[i];
-        char full[1024];
-        if (strchr(base, '?')) {
-            snprintf(full, sizeof(full), "%.760s&param=120y120", base);
-        } else {
-            snprintf(full, sizeof(full), "%.760s?param=120y120", base);
+    /* Sample only the output pixels that land in this JPEG block. */
+    int stride = (rect->right - rect->left + 1) * 3;
+    int x0 = (rect->left * ctx->w + ctx->src_w - 1) / ctx->src_w;
+    int x1 = ((rect->right + 1) * ctx->w + ctx->src_w - 1) / ctx->src_w;
+    int y0 = (rect->top * ctx->h + ctx->src_h - 1) / ctx->src_h;
+    int y1 = ((rect->bottom + 1) * ctx->h + ctx->src_h - 1) / ctx->src_h;
+    const uint8_t *src = bitmap;
+    for (int y = y0; y < y1; y++) {
+        int sy = y * ctx->src_h / ctx->h - rect->top;
+        for (int x = x0; x < x1; x++) {
+            int sx = x * ctx->src_w / ctx->w - rect->left;
+            const uint8_t *s = src + (size_t)sy * stride + sx * 3;
+            uint8_t *d = ctx->rgb + ((size_t)y * ctx->w + x) * 3;
+            d[0] = s[2];
+            d[1] = s[1];
+            d[2] = s[0];
         }
-        memset(&r, 0, sizeof(r));
-        esp_err_t err = http_request(full, NULL, NULL, NULL, &r, 512 * 1024);
-        if (err == ESP_OK && r.status == 200 && r.data && r.len > 0) {
-            got = true;
-        } else {
-            ESP_LOGW(TAG, "cover fetch try %d failed: %s status=%d len=%u",
-                     i + 1, esp_err_to_name(err), r.status, (unsigned)r.len);
-            http_response_free(&r);
-        }
     }
-    if (!got) return NULL;
-
-    const char *ext = "jpg";
-    if (r.len >= 8 && (uint8_t)r.data[0] == 0x89 && (uint8_t)r.data[1] == 'P' &&
-        (uint8_t)r.data[2] == 'N' && (uint8_t)r.data[3] == 'G') {
-        ext = "png";   /* NetEase's "jpg" URLs actually return PNG */
-    }
-    snprintf(s_path, sizeof(s_path), "%s/cache/cover_%lu.%s",
-             SD_MOUNT_POINT, (unsigned long)++s_seq, ext);
-    FILE *f = fopen(s_path, "wb");
-    if (!f) {
-        http_response_free(&r);
-        s_path[0] = 0;
-        return NULL;
-    }
-    size_t expect = r.len;
-    size_t written = fwrite(r.data, 1, r.len, f);
-    fclose(f);
-    ESP_LOGI(TAG, "cover cached (%u bytes) -> %s", (unsigned)written, s_path);
-    http_response_free(&r);
-    if (written != expect) {
-        remove(s_path);
-        s_path[0] = 0;
-        return NULL;
-    }
-    return s_path;
+    return 1;
 }
 
-void cover_cache_set_file(const char *path)
+void cover_prepare(cover_image_t *image, http_cancel_cb_t cancel, void *cancel_user)
 {
-    drop_old_cache();
-    if (!path || !path[0]) return;
-    FILE *f = fopen(path, "rb");
-    if (f) {
-        fclose(f);
-        snprintf(s_path, sizeof(s_path), "%s", path);
-        ESP_LOGI(TAG, "local cover: %s", s_path);
+    if (!image->data) return;
+    if (image->len >= 24 && memcmp(image->data, "\x89PNG\r\n\x1a\n", 8) == 0) return;
+    bool jpeg = image->len >= 3 && memcmp(image->data, "\xff\xd8\xff", 3) == 0;
+    uint8_t *work = jpeg ? heap_caps_malloc(4096, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT) : NULL;
+    if (jpeg && !work) work = heap_caps_malloc(4096, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    jpeg_decode_t ctx = {
+        .data = image->data, .len = image->len, .cancel = cancel, .cancel_user = cancel_user,
+    };
+    JDEC jd;
+    JRESULT result = work ? jd_prepare(&jd, read_jpeg, work, 4096, &ctx) : JDR_MEM1;
+    size_t bytes = 0;
+    if (result == JDR_OK && jd.width && jd.height && (uint32_t)jd.width * jd.height <= 32u * 1024 * 1024) {
+        ctx.src_w = jd.width;
+        ctx.src_h = jd.height;
+        ctx.w = jd.width > 512 ? 512 : jd.width;
+        ctx.h = jd.height > 512 ? 512 : jd.height;
+        bytes = (size_t)ctx.w * ctx.h * 3;
+        ctx.rgb = heap_caps_malloc(bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        result = ctx.rgb ? jd_decomp(&jd, copy_jpeg_block, 0) : JDR_MEM1;
     } else {
-        ESP_LOGW(TAG, "local cover missing: %s", path);
+        result = JDR_FMT1;
+    }
+    heap_caps_free(work);
+    heap_caps_free(image->data);
+    *image = (cover_image_t){0};
+    if (result == JDR_OK) {
+        *image = (cover_image_t){.data = ctx.rgb, .len = bytes, .width = ctx.w, .height = ctx.h};
+        ESP_LOGI(TAG, "JPEG %ux%u -> %dx%d", (unsigned)jd.width, (unsigned)jd.height, ctx.w, ctx.h);
+    } else {
+        heap_caps_free(ctx.rgb);
     }
 }
 
-const char *cover_cache_path(void)
+bool cover_cache_take_image(cover_image_t *image)
 {
-    return s_path[0] ? s_path : NULL;
+    if (!image->data) return false;
+    cover_cache_clear();
+    s_image = *image;
+    *image = (cover_image_t){0};
+    return true;
+}
+
+const cover_image_t *cover_cache_image(void)
+{
+    return s_image.data ? &s_image : NULL;
+}
+
+unsigned cover_cache_generation(void)
+{
+    return s_generation;
 }
 
 void cover_cache_clear(void)
 {
-    drop_old_cache();
+    heap_caps_free(s_image.data);
+    s_image = (cover_image_t){0};
+    s_generation++;
 }

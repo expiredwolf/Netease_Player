@@ -99,8 +99,7 @@ static cJSON *get_json_cookie(const char *url, const char *body, const char *cty
     }
     cJSON *root = cJSON_Parse(r.data);
     if (!root) {
-        ESP_LOGW(TAG, "JSON parse failed: status=%d len=%u head=%.180s",
-                 r.status, (unsigned)r.len, r.data ? r.data : "");
+        ESP_LOGW(TAG, "JSON parse failed: status=%d len=%u", r.status, (unsigned)r.len);
     }
     http_response_free(&r);
     if (!root) {
@@ -120,7 +119,9 @@ static cJSON *get_json_cookie(const char *url, const char *body, const char *cty
 
 static cJSON *get_json(const char *url, const char *body, const char *ctype, size_t max)
 {
-    return get_json_cookie(url, body, ctype, max, config_get_cookie());
+    char cookie[COOKIE_MAX_LEN];
+    config_get_cookie(cookie, sizeof(cookie));
+    return get_json_cookie(url, body, ctype, max, cookie);
 }
 
 static void parse_artists(cJSON *song, char *out, size_t cap)
@@ -211,7 +212,12 @@ static esp_err_t fetch_account_impl(const char *cookie, ne_account_t *out)
 
 esp_err_t ne_fetch_account(ne_account_t *out)
 {
-    return fetch_account_impl(config_get_cookie(), out);
+    char cookie[COOKIE_MAX_LEN];
+    if (!config_get_cookie(cookie, sizeof(cookie))) {
+        set_error("请先扫码登录");
+        return ESP_ERR_NOT_FOUND;
+    }
+    return fetch_account_impl(cookie, out);
 }
 
 esp_err_t ne_fetch_account_with_cookie(const char *cookie, ne_account_t *out)
@@ -382,81 +388,80 @@ esp_err_t ne_search(const char *keyword, ne_track_t **out, int *count, int limit
     return n > 0 ? ESP_OK : ESP_FAIL;
 }
 
-static const char *const quality_ladder[] = {
-    "standard", "exhigh", "lossless", "hires", "jymaster"
-};
-
-static int quality_index(const char *level)
+static int service_quality_rank(const char *level)
 {
-    for (int i = 0; i < 5; i++) {
-        if (level && strcmp(level, quality_ladder[i]) == 0) return i;
+    static const char *const levels[] = {
+        "standard", "exhigh", "lossless", "hires", "jyeffect", "sky", "jymaster"
+    };
+    for (int i = 0; i < sizeof(levels) / sizeof(levels[0]); i++) {
+        if (strcmp(level, levels[i]) == 0) return i;
     }
-    return 2;  /* lossless */
+    return -1;
+}
+
+esp_err_t ne_request_song_url(int64_t song_id, int quality, ne_song_url_t *out,
+                             http_cancel_cb_t cancel, void *cancel_user)
+{
+    if (!out || quality < 0 || quality >= QUALITY_COUNT) return ESP_ERR_INVALID_ARG;
+    memset(out, 0, sizeof(*out));
+    const char *level = config_quality_level(quality);
+    const char *fmt = quality <= QUALITY_EXHIGH ? "mp3" : "flac";
+    const char *endpoint = "https://interface3.music.163.com/eapi/song/enhance/player/url/v1";
+
+    char payload[256];
+    snprintf(payload, sizeof(payload),
+             "{\"ids\":[%lld],\"level\":\"%s\",\"encodeType\":\"%s\","
+             "\"header\":\"{\\\"os\\\":\\\"pc\\\",\\\"appver\\\":\\\"\\\",\\\"osver\\\":\\\"\\\","
+             "\\\"deviceId\\\":\\\"pyncm!\\\",\\\"requestId\\\":\\\"%u\\\"}\"}",
+             (long long)song_id, level, fmt, (unsigned)(esp_random() % 10000000 + 20000000));
+    char params[1024];
+    esp_err_t err = ne_eapi_encrypt(endpoint, payload, params, sizeof(params));
+    if (err != ESP_OK) return err;
+
+    char body[1100];
+    snprintf(body, sizeof(body), "params=%s", params);
+    char cookie[COOKIE_MAX_LEN];
+    config_get_cookie(cookie, sizeof(cookie));
+    http_response_t response;
+    err = http_request_cancelable(endpoint, body, "application/x-www-form-urlencoded",
+                                  cookie, &response, 131072, cancel, cancel_user);
+    if (err != ESP_OK || response.status != 200) {
+        http_response_free(&response);
+        return err != ESP_OK ? err : ESP_ERR_INVALID_RESPONSE;
+    }
+    cJSON *root = cJSON_Parse(response.data);
+    http_response_free(&response);
+    cJSON *item = cJSON_GetArrayItem(cJSON_GetObjectItem(root, "data"), 0);
+    cJSON *url = cJSON_GetObjectItem(item, "url");
+    cJSON *alvl = cJSON_GetObjectItem(item, "level");
+    const char *actual = cJSON_IsString(alvl) ? alvl->valuestring : level;
+    if (!cJSON_IsString(url) || !url->valuestring[0] ||
+        service_quality_rank(actual) > service_quality_rank(level)) {
+        cJSON_Delete(root);
+        return ESP_ERR_NOT_FOUND;
+    }
+    copy_clean(out->url, sizeof(out->url), url->valuestring);
+    copy_clean(out->level, sizeof(out->level), actual);
+    cJSON *type = cJSON_GetObjectItem(item, "type");
+    if (cJSON_IsString(type)) copy_clean(out->type, sizeof(out->type), type->valuestring);
+    if (!out->type[0]) snprintf(out->type, sizeof(out->type), "%s",
+                               strstr(out->url, ".flac") ? "flac" : "mp3");
+    out->bitrate = (int)jid(item, "br");
+    out->size = jid(item, "size");
+    cJSON_Delete(root);
+    ESP_LOGI(TAG, "song %lld: requested %s, got %s %s %dkbps", (long long)song_id,
+             level, out->level, out->type, out->bitrate / 1000);
+    return ESP_OK;
 }
 
 esp_err_t ne_get_song_url(int64_t song_id, const char *level, ne_song_url_t *out)
 {
     if (!out) return ESP_ERR_INVALID_ARG;
-    memset(out, 0, sizeof(*out));
-    int start = quality_index(level);
-
-    for (int attempt = 0; attempt <= start; attempt++) {
-        const char *lvl = quality_ladder[start - attempt];
-
-        cJSON *payload = cJSON_CreateObject();
-        cJSON *ids = cJSON_AddArrayToObject(payload, "ids");
-        cJSON_AddItemToArray(ids, cJSON_CreateNumber((double)song_id));
-        cJSON_AddStringToObject(payload, "level", lvl);
-        cJSON_AddStringToObject(payload, "encodeType", "flac");
-        char header[128];
-        snprintf(header, sizeof(header),
-                 "{\"os\":\"pc\",\"appver\":\"\",\"osver\":\"\",\"deviceId\":\"pyncm!\","
-                 "\"requestId\":\"%u\"}", (unsigned)(esp_random() % 10000000 + 20000000));
-        cJSON_AddStringToObject(payload, "header", header);
-        char *json = cJSON_PrintUnformatted(payload);
-        cJSON_Delete(payload);
-        if (!json) {
-            set_error("内存不足");
-            return ESP_FAIL;
-        }
-
-        char params[1024];
-        esp_err_t err = ne_eapi_encrypt(
-            "https://interface3.music.163.com/eapi/song/enhance/player/url/v1",
-            json, params, sizeof(params));
-        cJSON_free(json);
-        if (err != ESP_OK) {
-            set_error("URL 加密失败");
-            return ESP_FAIL;
-        }
-        char body[1100];
-        snprintf(body, sizeof(body), "params=%s", params);
-        cJSON *root = get_json(
-            "https://interface3.music.163.com/eapi/song/enhance/player/url/v1",
-            body, "application/x-www-form-urlencoded", 131072);
-        if (!root) continue;
-        cJSON *data = cJSON_GetObjectItem(root, "data");
-        cJSON *item = cJSON_GetArrayItem(data, 0);
-        cJSON *url = cJSON_GetObjectItem(item, "url");
-        if (url && cJSON_IsString(url) && url->valuestring[0]) {
-            copy_clean(out->url, sizeof(out->url), url->valuestring);
-            cJSON *type = cJSON_GetObjectItem(item, "type");
-            if (type && cJSON_IsString(type)) copy_clean(out->type, sizeof(out->type), type->valuestring);
-            cJSON *alvl = cJSON_GetObjectItem(item, "level");
-            if (alvl && cJSON_IsString(alvl)) copy_clean(out->level, sizeof(out->level), alvl->valuestring);
-            cJSON *br = cJSON_GetObjectItem(item, "br");
-            out->bitrate = br ? br->valueint : 0;
-            cJSON *sz = cJSON_GetObjectItem(item, "size");
-            out->size = sz ? (int64_t)sz->valuedouble : 0;
-            if (!out->type[0]) snprintf(out->type, sizeof(out->type), "%s",
-                                        strstr(out->url, ".flac") ? "flac" : "mp3");
-            cJSON_Delete(root);
-            ESP_LOGI(TAG, "song %lld -> %s %s %dkbps", (long long)song_id,
-                     out->level, out->type, out->bitrate / 1000);
-            return ESP_OK;
-        }
-        cJSON_Delete(root);
-        ESP_LOGD(TAG, "no URL at level %s, trying lower", lvl);
+    int max_rank = service_quality_rank(level ? level : "");
+    if (max_rank < 0) max_rank = service_quality_rank(config_quality_level(QUALITY_LOSSLESS));
+    for (int q = QUALITY_COUNT - 1; q >= QUALITY_STANDARD; q--) {
+        if (service_quality_rank(config_quality_level(q)) > max_rank) continue;
+        if (ne_request_song_url(song_id, q, out, NULL, NULL) == ESP_OK) return ESP_OK;
     }
     set_error("当前歌曲暂无可用音质");
     return ESP_FAIL;
@@ -480,13 +485,12 @@ esp_err_t ne_fetch_lyric(int64_t song_id, ne_lyric_t *out)
     memset(out, 0, sizeof(*out));
     char url[256];
     snprintf(url, sizeof(url),
-             "https://music.163.com/api/song/lyric?id=%lld&lv=-1&kv=-1&tv=-1&yv=1",
+             "https://music.163.com/api/song/lyric?id=%lld&lv=-1&kv=-1&tv=0&yv=1",
              (long long)song_id);
     cJSON *root = get_json(url, NULL, NULL, LYRIC_MAX_LEN);
     if (!root) return ESP_FAIL;
     out->lrc = dup_clean(cJSON_GetObjectItem(root, "lrc"), "lyric");
     out->yrc = dup_clean(cJSON_GetObjectItem(root, "yrc"), "lyric");
-    out->trans = dup_clean(cJSON_GetObjectItem(root, "tlyric"), "lyric");
     cJSON_Delete(root);
     return out->lrc || out->yrc ? ESP_OK : ESP_ERR_NOT_FOUND;
 }
@@ -496,7 +500,6 @@ void ne_lyric_free(ne_lyric_t *lyric)
     if (!lyric) return;
     if (lyric->lrc) heap_caps_free(lyric->lrc);
     if (lyric->yrc) heap_caps_free(lyric->yrc);
-    if (lyric->trans) heap_caps_free(lyric->trans);
     memset(lyric, 0, sizeof(*lyric));
 }
 

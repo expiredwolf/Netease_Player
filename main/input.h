@@ -27,6 +27,7 @@ typedef enum {
 typedef struct {
     input_key_t key;
     input_action_t action;
+    int64_t time_ms;
 } input_event_t;
 
 esp_err_t input_init(void);

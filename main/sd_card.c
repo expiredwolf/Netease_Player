@@ -13,10 +13,13 @@ static const char *TAG = "sd";
 
 static sdmmc_card_t *s_card;
 static bool s_mounted;
+static uint32_t s_mount_generation;
+static unsigned s_readers;
+static portMUX_TYPE s_mount_lock = portMUX_INITIALIZER_UNLOCKED;
 
 esp_err_t sd_card_init(void)
 {
-    if (s_mounted) return ESP_OK;
+    if (sd_card_is_mounted()) return ESP_OK;
 
     esp_vfs_fat_sdmmc_mount_config_t mount_cfg = {
         .format_if_mount_failed = false,
@@ -65,7 +68,10 @@ esp_err_t sd_card_init(void)
         ESP_LOGW(TAG, "could not raise SD clock: %s", esp_err_to_name(clk_err));
     }
 
+    portENTER_CRITICAL(&s_mount_lock);
     s_mounted = true;
+    s_mount_generation++;
+    portEXIT_CRITICAL(&s_mount_lock);
     const char *type = "unknown";
     if (s_card) {
         switch (s_card->ocr & 0x00FF0000) {
@@ -87,31 +93,73 @@ esp_err_t sd_card_init(void)
 
 void sd_card_deinit(void)
 {
-    if (!s_mounted) return;
+    portENTER_CRITICAL(&s_mount_lock);
+    bool mounted = s_mounted;
+    s_mounted = false;
+    portEXIT_CRITICAL(&s_mount_lock);
+    if (!mounted) return;
+    for (;;) {
+        portENTER_CRITICAL(&s_mount_lock);
+        unsigned readers = s_readers;
+        portEXIT_CRITICAL(&s_mount_lock);
+        if (!readers) break;
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
     esp_vfs_fat_sdcard_unmount(SD_MOUNT_POINT, s_card);
     s_card = NULL;
-    s_mounted = false;
 }
 
 bool sd_card_is_mounted(void)
 {
-    return s_mounted;
+    portENTER_CRITICAL(&s_mount_lock);
+    bool mounted = s_mounted;
+    portEXIT_CRITICAL(&s_mount_lock);
+    return mounted;
+}
+
+uint32_t sd_card_mount_generation(void)
+{
+    portENTER_CRITICAL(&s_mount_lock);
+    uint32_t generation = s_mount_generation;
+    portEXIT_CRITICAL(&s_mount_lock);
+    return generation;
+}
+
+bool sd_card_acquire(void)
+{
+    portENTER_CRITICAL(&s_mount_lock);
+    bool mounted = s_mounted;
+    if (mounted) s_readers++;
+    portEXIT_CRITICAL(&s_mount_lock);
+    return mounted;
+}
+
+void sd_card_release(void)
+{
+    portENTER_CRITICAL(&s_mount_lock);
+    s_readers--;
+    portEXIT_CRITICAL(&s_mount_lock);
 }
 
 uint64_t sd_card_total_bytes(void)
 {
-    if (!s_card) return 0;
-    return (uint64_t)s_card->csd.capacity * s_card->csd.sector_size;
+    if (!sd_card_acquire()) return 0;
+    uint64_t total = (uint64_t)s_card->csd.capacity * s_card->csd.sector_size;
+    sd_card_release();
+    return total;
 }
 
 uint64_t sd_card_free_bytes(void)
 {
-    if (!s_mounted) return 0;
+    if (!sd_card_acquire()) return 0;
     FATFS *fs = NULL;
     DWORD free_clusters = 0;
-    if (f_getfree("0:", &free_clusters, &fs) != FR_OK || !fs) return 0;
-    uint64_t cluster = (uint64_t)fs->csize * 512;
-    return (uint64_t)free_clusters * cluster;
+    uint64_t free_bytes = 0;
+    if (f_getfree("0:", &free_clusters, &fs) == FR_OK && fs) {
+        free_bytes = (uint64_t)free_clusters * fs->csize * 512;
+    }
+    sd_card_release();
+    return free_bytes;
 }
 
 const char *sd_card_mount_point(void)

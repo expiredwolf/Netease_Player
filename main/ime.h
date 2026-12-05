@@ -10,10 +10,8 @@ typedef enum {
 
 typedef struct {
     char text[64];
-    char pinyin[64];
 } ime_candidate_t;
 
-bool ime_init(void);
-bool ime_ready(void);
-int ime_lookup(const char *composition, int mode, ime_candidate_t *out, int max);
-int ime_assoc(const char *word, ime_candidate_t *out, int max);
+void ime_init(void);
+int ime_lookup(const char *composition, ime_mode_t mode, bool english,
+               ime_candidate_t *out, int max);

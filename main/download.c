@@ -10,43 +10,43 @@
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
-#include "freertos/semphr.h"
+#include <stdatomic.h>
 #include <stdio.h>
 #include <string.h>
 #include <strings.h>
 #include <stdlib.h>
-#include <ctype.h>
-#include <inttypes.h>
 
 static const char *TAG = "download";
 
 typedef enum { DL_IDLE = 0, DL_RUNNING, DL_DONE, DL_ERROR } dl_state_t;
 
-static volatile dl_state_t s_state = DL_IDLE;
-static volatile int s_progress;
+static atomic_int s_state = DL_IDLE;
+static atomic_int s_progress;
 static char s_status[128];
-static SemaphoreHandle_t s_lock;
+static portMUX_TYPE s_status_lock = portMUX_INITIALIZER_UNLOCKED;
 static ne_track_t s_track;
 static int s_quality;
 
 static void set_status(const char *text, int progress)
 {
-    if (s_lock) xSemaphoreTake(s_lock, portMAX_DELAY);
-    snprintf(s_status, sizeof(s_status), "%s", text ? text : "");
-    s_progress = progress;
-    if (s_lock) xSemaphoreGive(s_lock);
+    size_t len = strnlen(text, sizeof(s_status) - 1);
+    portENTER_CRITICAL(&s_status_lock);
+    memcpy(s_status, text, len);
+    s_status[len] = '\0';
+    portEXIT_CRITICAL(&s_status_lock);
+    atomic_store(&s_progress, progress);
 }
 
 static void sanitize(char *s)
 {
     for (; *s; s++) {
-        if (*s == '/' || *s == '\\' || *s == ':' || *s == '*' ||
+        if ((unsigned char)*s < 0x20 || *s == '/' || *s == '\\' || *s == ':' || *s == '*' ||
             *s == '?' || *s == '"' || *s == '<' || *s == '>' || *s == '|')
             *s = '_';
     }
 }
 
-static esp_err_t http_to_file(const char *url, const char *path, int *percent, int base)
+static esp_err_t http_to_file(const char *url, const char *path)
 {
     esp_http_client_config_t cfg = {
         .url = url,
@@ -70,7 +70,7 @@ static esp_err_t http_to_file(const char *url, const char *path, int *percent, i
     int64_t total = esp_http_client_fetch_headers(c);
     int status = esp_http_client_get_status_code(c);
     if (status != 200) {
-        ESP_LOGE(TAG, "HTTP %d for %s", status, url);
+        ESP_LOGE(TAG, "audio download: HTTP %d", status);
         esp_http_client_close(c);
         esp_http_client_cleanup(c);
         return ESP_FAIL;
@@ -100,8 +100,9 @@ static esp_err_t http_to_file(const char *url, const char *path, int *percent, i
             }
             got += n;
             zero = 0;
-            if (total > 0 && percent) {
-                *percent = base + (int)((got * 100) / total) * (100 - base) / 100;
+            if (total > 0) {
+                int progress = 10 + (int)((got * 72) / total);
+                atomic_store(&s_progress, progress > 82 ? 82 : progress);
             }
         } else if (n == 0) {
             if (esp_http_client_is_complete_data_received(c)) break;
@@ -113,10 +114,45 @@ static esp_err_t http_to_file(const char *url, const char *path, int *percent, i
         }
     }
     heap_caps_free(buf);
-    fclose(f);
+    if (fclose(f) != 0 || got == 0 || (total > 0 && total != got)) err = ESP_FAIL;
     esp_http_client_close(c);
     esp_http_client_cleanup(c);
     return err;
+}
+
+/* Flush and publish only complete files. All callers use a sibling temp file. */
+static bool publish_file(FILE *out, const char *temp, const char *final, bool complete)
+{
+    if (fclose(out) != 0) complete = false;
+    if (complete && rename(temp, final) == 0) return true;
+    remove(temp);
+    return false;
+}
+
+static bool copy_audio(FILE *in, FILE *out)
+{
+    uint8_t *buf = heap_caps_malloc(16384, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!buf) return false;
+    bool copied = false;
+    size_t n;
+    while ((n = fread(buf, 1, 16384, in)) > 0) {
+        if (fwrite(buf, 1, n, out) != n) break;
+        copied = true;
+    }
+    bool complete = copied && feof(in) && !ferror(in) && !ferror(out);
+    heap_caps_free(buf);
+    return complete;
+}
+
+static bool write_sidecar(const char *path, const void *data, size_t len)
+{
+    char temp[640];
+    int n = snprintf(temp, sizeof(temp), "%s.part", path);
+    if (n < 0 || n >= sizeof(temp)) return false;
+    FILE *f = fopen(temp, "wb");
+    if (!f) return false;
+    bool complete = fwrite(data, 1, len, f) == len;
+    return publish_file(f, temp, path, complete);
 }
 
 static size_t syncsafe(uint8_t out[4], uint32_t v)
@@ -138,9 +174,9 @@ static uint8_t *id3_frame(uint8_t *p, const char *id, const uint8_t *body, size_
     return p + 10 + len;
 }
 
-static esp_err_t write_mp3_tagged(const char *part, const char *final,
-                                  const ne_track_t *t, const char *lyrics,
-                                  const uint8_t *cover, size_t cover_len)
+static esp_err_t write_mp3_tagged(const char *part, const char *temp, const char *final,
+                                   const ne_track_t *t, const char *lyrics,
+                                   const uint8_t *cover, size_t cover_len, const char *mime)
 {
     FILE *in = fopen(part, "rb");
     if (!in) return ESP_FAIL;
@@ -150,7 +186,7 @@ static esp_err_t write_mp3_tagged(const char *part, const char *final,
         audio_off = 10 + ((head[6] & 0x7F) << 21) + ((head[7] & 0x7F) << 14) +
                     ((head[8] & 0x7F) << 7) + (head[9] & 0x7F);
     }
-    fseek(in, audio_off, SEEK_SET);
+    if (fseek(in, audio_off, SEEK_SET) != 0) { fclose(in); return ESP_FAIL; }
 
     size_t cap = 1024 + (lyrics ? strlen(lyrics) : 0) + cover_len;
     uint8_t *frames = heap_caps_malloc(cap, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
@@ -186,8 +222,8 @@ static esp_err_t write_mp3_tagged(const char *part, const char *final,
         if (b) {
             size_t o = 0;
             b[o++] = 3;
-            memcpy(b + o, "image/jpeg", 11); o += 11;
-            b[o++] = 0;
+            size_t mime_len = strlen(mime) + 1;
+            memcpy(b + o, mime, mime_len); o += mime_len;
             b[o++] = 3;
             b[o++] = 0;
             memcpy(b + o, cover, cover_len); o += cover_len;
@@ -197,22 +233,17 @@ static esp_err_t write_mp3_tagged(const char *part, const char *final,
     }
 
     size_t flen = (size_t)(p - frames);
-    FILE *out = fopen(final, "wb");
+    FILE *out = fopen(temp, "wb");
     if (!out) { heap_caps_free(frames); fclose(in); return ESP_FAIL; }
     uint8_t hdr[10] = {'I', 'D', '3', 4, 0, 0};
     syncsafe(hdr + 6, (uint32_t)flen);
-    fwrite(hdr, 1, 10, out);
-    fwrite(frames, 1, flen, out);
+    bool tags_ok = fwrite(hdr, 1, sizeof(hdr), out) == sizeof(hdr) &&
+                   fwrite(frames, 1, flen, out) == flen;
     heap_caps_free(frames);
 
-    uint8_t *buf = heap_caps_malloc(16384, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (!buf) { fclose(in); fclose(out); return ESP_ERR_NO_MEM; }
-    size_t n;
-    while ((n = fread(buf, 1, 16384, in)) > 0) fwrite(buf, 1, n, out);
-    heap_caps_free(buf);
+    bool complete = tags_ok && copy_audio(in, out);
     fclose(in);
-    fclose(out);
-    return ESP_OK;
+    return publish_file(out, temp, final, complete) ? ESP_OK : ESP_FAIL;
 }
 
 static void put_le32(uint8_t *p, uint32_t v)
@@ -250,9 +281,10 @@ static bool jpeg_dimensions(const uint8_t *d, size_t n, uint32_t *w, uint32_t *h
     return false;
 }
 
-static esp_err_t write_flac_tagged(const char *part, const char *final,
-                                   const ne_track_t *t, const char *lyrics,
-                                   const uint8_t *cover, size_t cover_len)
+static esp_err_t write_flac_tagged(const char *part, const char *temp, const char *final,
+                                    const ne_track_t *t, const char *lyrics,
+                                    const uint8_t *cover, size_t cover_len, const char *mime,
+                                    uint32_t iw, uint32_t ih)
 {
     FILE *in = fopen(part, "rb");
     if (!in) return ESP_FAIL;
@@ -262,24 +294,23 @@ static esp_err_t write_flac_tagged(const char *part, const char *final,
         return ESP_FAIL;
     }
     uint8_t streaminfo[34];
-    bool have_info = false;
-    long audio_off = 4;
-    for (;;) {
-        uint8_t h[4];
-        if (fread(h, 1, 4, in) != 4) break;
-        uint32_t len = ((uint32_t)h[1] << 16) | ((uint32_t)h[2] << 8) | h[3];
-        long next = ftell(in) + len;
-        if ((h[0] & 0x7F) == 0 && len == 34) {
-            fread(streaminfo, 1, 34, in);
-            have_info = true;
-        } else {
-            fseek(in, len, SEEK_CUR);
-        }
-        audio_off = next;
-        if (h[0] & 0x80) break;
+    uint8_t first[4];
+    if (fread(first, 1, sizeof(first), in) != sizeof(first) ||
+        (first[0] & 0x7f) != 0 || first[1] != 0 || first[2] != 0 || first[3] != 34 ||
+        fread(streaminfo, 1, sizeof(streaminfo), in) != sizeof(streaminfo)) {
+        fclose(in);
+        return ESP_FAIL;
     }
-    if (!have_info) { fclose(in); return ESP_FAIL; }
-    fseek(in, audio_off, SEEK_SET);
+    uint8_t flags = first[0];
+    while (!(flags & 0x80)) {
+        uint8_t h[4];
+        if (fread(h, 1, sizeof(h), in) != sizeof(h) ||
+            fseek(in, ((long)h[1] << 16) | ((long)h[2] << 8) | h[3], SEEK_CUR) != 0) {
+            fclose(in);
+            return ESP_FAIL;
+        }
+        flags = h[0];
+    }
 
     /* Vorbis comment */
     char comments[5][512];
@@ -316,10 +347,15 @@ static esp_err_t write_flac_tagged(const char *part, const char *final,
         memcpy(q, lrc_comment, l); q += l;
     }
 
-    size_t plen = 0;
-    if (cover && cover_len) plen = 4 + 4 + 10 + 4 + 4 + 4 + 4 + 4 + 4 + cover_len;
-    FILE *out = fopen(final, "wb");
-    if (!out) { heap_caps_free(vc); fclose(in); return ESP_FAIL; }
+    size_t mime_len = cover ? strlen(mime) : 0;
+    size_t plen = 32 + mime_len + cover_len;
+    FILE *out = fopen(temp, "wb");
+    if (!out) {
+        heap_caps_free(lrc_comment);
+        heap_caps_free(vc);
+        fclose(in);
+        return ESP_FAIL;
+    }
     fwrite("fLaC", 1, 4, out);
     uint8_t bh[4] = {0, 0, 0, 34};
     fwrite(bh, 1, 4, out);
@@ -341,11 +377,9 @@ static esp_err_t write_flac_tagged(const char *part, const char *final,
         fwrite(ph, 1, 4, out);
         uint8_t b4[4];
         put_be32(b4, 3); fwrite(b4, 1, 4, out);
-        put_be32(b4, 10); fwrite(b4, 1, 4, out);
-        fwrite("image/jpeg", 1, 10, out);
+        put_be32(b4, mime_len); fwrite(b4, 1, 4, out);
+        fwrite(mime, 1, mime_len, out);
         put_be32(b4, 0); fwrite(b4, 1, 4, out);
-        uint32_t iw = 0, ih = 0;
-        jpeg_dimensions(cover, cover_len, &iw, &ih);
         put_be32(b4, iw); fwrite(b4, 1, 4, out);
         put_be32(b4, ih); fwrite(b4, 1, 4, out);
         put_be32(b4, 24); fwrite(b4, 1, 4, out);
@@ -354,26 +388,21 @@ static esp_err_t write_flac_tagged(const char *part, const char *final,
         fwrite(cover, 1, cover_len, out);
     }
 
-    uint8_t *buf = heap_caps_malloc(16384, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (!buf) { fclose(in); fclose(out); return ESP_ERR_NO_MEM; }
-    size_t n;
-    while ((n = fread(buf, 1, 16384, in)) > 0) fwrite(buf, 1, n, out);
-    heap_caps_free(buf);
+    bool complete = !ferror(out) && copy_audio(in, out);
     fclose(in);
-    fclose(out);
-    return ESP_OK;
+    return publish_file(out, temp, final, complete) ? ESP_OK : ESP_FAIL;
 }
 
 static void download_task(void *arg)
 {
     ne_track_t *t = (ne_track_t *)arg;
     char base[256];
-    snprintf(base, sizeof(base), "%s - %s", t->artist, t->name);
+    const char *level = config_quality_level(s_quality);
+    snprintf(base, sizeof(base), "%s - %s [%lld-%s]", t->artist, t->name, (long long)t->id, level);
     sanitize(base);
     if (!base[0]) snprintf(base, sizeof(base), "%lld", (long long)t->id);
 
     ne_song_url_t su;
-    const char *level = config_quality_level(s_quality);
     set_status("获取播放地址…", 5);
     if (ne_get_song_url(t->id, level, &su) != ESP_OK) {
         set_status(ne_last_error(), 0);
@@ -382,15 +411,21 @@ static void download_task(void *arg)
         return;
     }
     const char *ext = strcasecmp(su.type, "flac") == 0 ? "flac" : "mp3";
-    char part[640], final[640], lrc_path[640], cover_path[640];
-    snprintf(part, sizeof(part), "%s/%s.part", SD_MUSIC_DIR, base);
+    char part[640], tagged[640], final[640];
+    snprintf(part, sizeof(part), "%s/%s.audio.part", SD_MUSIC_DIR, base);
+    snprintf(tagged, sizeof(tagged), "%s/%s.tags.part", SD_MUSIC_DIR, base);
     snprintf(final, sizeof(final), "%s/%s.%s", SD_MUSIC_DIR, base, ext);
-    snprintf(lrc_path, sizeof(lrc_path), "%s/%s.lrc", SD_MUSIC_DIR, base);
-    snprintf(cover_path, sizeof(cover_path), "%s/%s.jpg", SD_MUSIC_DIR, base);
+    FILE *existing = fopen(final, "rb");
+    if (existing) {
+        fclose(existing);
+        set_status("歌曲已下载", 100);
+        s_state = DL_DONE;
+        vTaskDelete(NULL);
+        return;
+    }
 
     set_status("下载音频…", 10);
-    int pct = 10;
-    if (http_to_file(su.url, part, &pct, 10) != ESP_OK) {
+    if (http_to_file(su.url, part) != ESP_OK) {
         remove(part);
         set_status("音频下载失败", 0);
         s_state = DL_ERROR;
@@ -402,63 +437,79 @@ static void download_task(void *arg)
     ne_lyric_t lyr;
     memset(&lyr, 0, sizeof(lyr));
     ne_fetch_lyric(t->id, &lyr);
-    if (lyr.lrc && lyr.lrc[0]) {
-        FILE *f = fopen(lrc_path, "wb");
-        if (f) {
-            fwrite(lyr.lrc, 1, strlen(lyr.lrc), f);
-            fclose(f);
-        }
-    }
-
     uint8_t *cover = NULL;
     size_t cover_len = 0;
+    const char *mime = NULL;
+    uint32_t iw = 0, ih = 0;
     if (t->cover_url[0]) {
         set_status("获取封面…", 88);
         http_response_t r;
         if (http_request(t->cover_url, NULL, NULL, NULL, &r, 1024 * 1024) == ESP_OK &&
             r.status == 200 && r.data && r.len > 0) {
-            cover = (uint8_t *)r.data;
-            cover_len = r.len;
-            r.data = NULL; /* transfer ownership */
-            FILE *f = fopen(cover_path, "wb");
-            if (f) { fwrite(cover, 1, cover_len, f); fclose(f); }
+            const uint8_t *image = (const uint8_t *)r.data;
+            if (jpeg_dimensions(image, r.len, &iw, &ih)) {
+                mime = "image/jpeg";
+            } else if (r.len >= 24 && memcmp(image, "\x89PNG\r\n\x1a\n", 8) == 0 &&
+                       memcmp(image + 12, "IHDR", 4) == 0) {
+                iw = ((uint32_t)image[16] << 24) | ((uint32_t)image[17] << 16) |
+                     ((uint32_t)image[18] << 8) | image[19];
+                ih = ((uint32_t)image[20] << 24) | ((uint32_t)image[21] << 16) |
+                     ((uint32_t)image[22] << 8) | image[23];
+                if (iw > 0 && ih > 0 && iw <= 8192 && ih <= 8192) mime = "image/png";
+            }
+            if (mime) {
+                cover = (uint8_t *)r.data;
+                cover_len = r.len;
+                r.data = NULL;
+            }
         }
         http_response_free(&r);
     }
 
     set_status("写入标签…", 92);
     esp_err_t werr = (ext[0] == 'f')
-        ? write_flac_tagged(part, final, t, lyr.lrc, cover, cover_len)
-        : write_mp3_tagged(part, final, t, lyr.lrc, cover, cover_len);
+        ? write_flac_tagged(part, tagged, final, t, lyr.lrc, cover, cover_len, mime, iw, ih)
+        : write_mp3_tagged(part, tagged, final, t, lyr.lrc, cover, cover_len, mime);
     remove(part);
-    if (cover) heap_caps_free(cover);
-    ne_lyric_free(&lyr);
 
     if (werr == ESP_OK) {
-        set_status("下载完成", 100);
-        s_state = DL_DONE;
+        bool extras_ok = true;
+        char sidecar[640];
+        if (lyr.lrc && lyr.lrc[0]) {
+            snprintf(sidecar, sizeof(sidecar), "%s/%s.lrc", SD_MUSIC_DIR, base);
+            extras_ok = write_sidecar(sidecar, lyr.lrc, strlen(lyr.lrc));
+        }
+        if (cover) {
+            snprintf(sidecar, sizeof(sidecar), "%s/%s.%s", SD_MUSIC_DIR, base,
+                     strcmp(mime, "image/png") == 0 ? "png" : "jpg");
+            if (!write_sidecar(sidecar, cover, cover_len)) extras_ok = false;
+        }
+        set_status(extras_ok ? "下载完成" : "音频已保存，附加文件写入失败", 100);
         ESP_LOGI(TAG, "saved %s", final);
     } else {
         set_status("写入标签失败", 0);
-        s_state = DL_ERROR;
     }
+    heap_caps_free(cover);
+    ne_lyric_free(&lyr);
+    atomic_store(&s_state, werr == ESP_OK ? DL_DONE : DL_ERROR);
     vTaskDelete(NULL);
 }
 
 bool download_start(const ne_track_t *track, int quality)
 {
-    if (!track || !sd_card_is_mounted()) return false;
-    if (s_state == DL_RUNNING) return false;
+    if (!track || track->id <= 0 || !sd_card_is_mounted()) return false;
+    int state = atomic_load(&s_state);
+    if (state == DL_RUNNING || !atomic_compare_exchange_strong(&s_state, &state, DL_RUNNING)) {
+        return false;
+    }
     s_track = *track;
     s_quality = quality;
-    s_state = DL_RUNNING;
-    s_progress = 0;
     set_status("准备下载…", 0);
     BaseType_t ok = xTaskCreatePinnedToCore(download_task, "download", 14336,
                                             &s_track, 4, NULL, 0);
     if (ok != pdPASS) {
-        s_state = DL_ERROR;
         set_status("下载任务创建失败", 0);
+        s_state = DL_ERROR;
         return false;
     }
     return true;
@@ -466,4 +517,13 @@ bool download_start(const ne_track_t *track, int quality)
 
 bool download_busy(void) { return s_state == DL_RUNNING; }
 int download_progress(void) { return s_progress; }
-const char *download_status(void) { return s_status; }
+void download_status(char *out, size_t out_len)
+{
+    if (!out || !out_len) return;
+    size_t len = out_len - 1;
+    if (len >= sizeof(s_status)) len = sizeof(s_status) - 1;
+    portENTER_CRITICAL(&s_status_lock);
+    memcpy(out, s_status, len);
+    out[len] = '\0';
+    portEXIT_CRITICAL(&s_status_lock);
+}

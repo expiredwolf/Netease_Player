@@ -1,3 +1,5 @@
+#pragma once
+
 #include <stdint.h>
 
 /* ======================================================================
@@ -8,15 +10,18 @@
  *
  * GPIO 26..37 are reserved for the in-package octal PSRAM/flash on
  * N16R8 modules and are deliberately avoided.  GPIO 19/20 are native
- * USB and 43/44 are UART0.  GPIO 38..42 are the JTAG pins; using them
- * as LCD GPIO means on-chip JTAG is unavailable, but the USB-Serial/
- * JTAG console on GPIO19/20 still works.
+ * USB and 43/44 are UART0. GPIO39..42 are external JTAG pads reused
+ * by the LCD. GPIO38 drives the RGB LED on DevKitC-1 v1.1; use the
+ * GPIO2 LCD clock option when that LED is connected to GPIO38.
  * ====================================================================== */
 
-/* PCM5102A I2S DAC
- * SCK/MCLK is normally tied to GND on the common purple PCM5102A
- * breakout (internal PLL).  If your board wires MCLK, use PIN_I2S_MCLK. */
+/* Ground SCK at the DAC in BCK PLL mode. Never connect a grounded
+ * SCK pad to the MCU's MCLK output. */
+#if NETEASE_DAC_BCK_PLL
+#define PIN_I2S_MCLK        (-1) /* I2S_GPIO_UNUSED */
+#else
 #define PIN_I2S_MCLK        4
+#endif
 #define PIN_I2S_BCLK        5
 #define PIN_I2S_LRCK        6
 #define PIN_I2S_DOUT        7
@@ -26,9 +31,9 @@
 #define LCD_HOST            SPI2_HOST
 #define LCD_H_RES           240
 #define LCD_V_RES           240
-#define LCD_PIXEL_CLOCK_HZ  (40 * 1000 * 1000)
+#define LCD_PIXEL_CLOCK_HZ  (NETEASE_LCD_SPI_MHZ * 1000 * 1000)
 #define LCD_SPI_MODE        0
-#define PIN_LCD_SCLK        38
+#define PIN_LCD_SCLK        NETEASE_LCD_SCLK
 #define PIN_LCD_MOSI        39
 #define PIN_LCD_CS          40
 #define PIN_LCD_DC          41
@@ -38,13 +43,11 @@
 #define LCD_INVERT_COLOR    1
 #define LCD_RGB_ORDER       0   /* 0 RGB, 1 BGR */
 
-/* SD card, SDMMC 1-bit mode.  FAT32 and exFAT are both handled by
- * ESP-IDF FatFs.  Pull-ups are enabled internally; add 10k-47k external
- * pull-ups on CMD/D0 if the card is unstable. */
+/* SDMMC 1-bit. Pull CMD and DAT0..DAT3 up to the card's 3.3 V
+ * with one 10 kΩ resistor per pin, including unused DAT1..DAT3. */
 #define PIN_SD_CLK          8
 #define PIN_SD_CMD          9
 #define PIN_SD_D0           16   /* freed by dropping the separate PREV button */
-#define PIN_WS2812          48   /* onboard RGB LED, not driven while SD is in use */
 #define SD_MOUNT_POINT      "/sdcard"
 #define SD_MUSIC_DIR        SD_MOUNT_POINT "/Music/Netease_Download"
 #define SD_FONT_DIR         SD_MOUNT_POINT "/fonts"
@@ -69,7 +72,7 @@
 #define AUDIO_DEFAULT_VOLUME   60
 #define AUDIO_RING_SIZE        (1024 * 1024)
 #define AUDIO_PREBUFFER_BYTES  (256 * 1024)
-#define AUDIO_LEVEL_DEFAULT    2   /* 0 standard, 1 exhigh, 2 lossless, 3 hires, 4 jymaster */
+#define AUDIO_LEVEL_DEFAULT    2   /* lossless */
 
 /* Application limits */
 #define MAX_TRACKS            500

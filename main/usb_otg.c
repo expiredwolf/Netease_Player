@@ -2,6 +2,7 @@
 #include "board.h"
 #include "sd_card.h"
 #include "audio_player.h"
+#include "download.h"
 #include "tinyusb.h"
 #include "tinyusb_default_config.h"
 #include "tinyusb_msc.h"
@@ -77,7 +78,7 @@ static void raw_sd_end(void)
 esp_err_t usb_otg_start(void)
 {
     if (s_active) return ESP_OK;
-    if (!sd_card_is_mounted()) return ESP_ERR_INVALID_STATE;
+    if (!sd_card_is_mounted() || download_busy()) return ESP_ERR_INVALID_STATE;
 
     player_stop();
     esp_err_t err = raw_sd_begin();

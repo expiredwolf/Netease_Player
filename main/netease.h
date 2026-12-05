@@ -3,6 +3,7 @@
 #include <stddef.h>
 #include "esp_err.h"
 #include "board.h"
+#include "http_util.h"
 
 #pragma once
 
@@ -40,7 +41,6 @@ typedef struct {
 typedef struct {
     char *lrc;
     char *yrc;
-    char *trans;
 } ne_lyric_t;
 
 typedef struct {
@@ -61,6 +61,8 @@ esp_err_t ne_fetch_playlist_tracks(int64_t playlist_id, ne_track_t **out, int *c
 esp_err_t ne_fetch_daily(ne_track_t **out, int *count);
 esp_err_t ne_search(const char *keyword, ne_track_t **out, int *count, int limit);
 esp_err_t ne_get_song_url(int64_t song_id, const char *level, ne_song_url_t *out);
+esp_err_t ne_request_song_url(int64_t song_id, int quality, ne_song_url_t *out,
+                             http_cancel_cb_t cancel, void *cancel_user);
 esp_err_t ne_fetch_lyric(int64_t song_id, ne_lyric_t *out);
 void ne_lyric_free(ne_lyric_t *lyric);
 esp_err_t ne_like_song(int64_t song_id, bool like);

@@ -1,7 +1,7 @@
 #include "wifi_manager.h"
 #include "config_store.h"
 #include "portal.h"
-#include "web_server.h"
+#include "web_access.h"
 #include "esp_wifi.h"
 #include "esp_event.h"
 #include "esp_netif.h"
@@ -11,6 +11,7 @@
 #include "freertos/event_groups.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
+#include <stdatomic.h>
 #include <string.h>
 #include <stdio.h>
 #include <time.h>
@@ -21,7 +22,7 @@ static EventGroupHandle_t s_events;
 #define BIT_CONNECTED BIT0
 #define BIT_FAIL      BIT1
 
-static bool s_portal = false;
+static atomic_bool s_portal;
 static bool s_connecting = false;
 static bool s_attempt_active = false;
 static bool s_wifi_started = false;
@@ -30,7 +31,7 @@ static esp_netif_t *s_ap_netif;
 static char s_ip[16] = "0.0.0.0";
 static char s_ssid[WIFI_SSID_LEN];
 static char s_ap_ssid[33];
-static char s_ap_pass[16] = "netease123";
+static char s_ap_pass[13];
 static char s_attempt_ssid[WIFI_SSID_LEN];
 static int s_attempt_index;
 static int s_attempt_total;
@@ -58,7 +59,7 @@ static void fill_sta_config(wifi_config_t *wc, const char *ssid, const char *pas
     n = pass ? strlen(pass) : 0;
     if (n > sizeof(wc->sta.password)) n = sizeof(wc->sta.password);
     if (n) memcpy(wc->sta.password, pass, n);
-    wc->sta.threshold.authmode = WIFI_AUTH_OPEN;
+    wc->sta.threshold.authmode = n ? WIFI_AUTH_WPA_PSK : WIFI_AUTH_OPEN;
     wc->sta.pmf_cfg.capable = true;
     wc->sta.pmf_cfg.required = false;
 }
@@ -135,7 +136,6 @@ static void event_handler(void *arg, esp_event_base_t base, int32_t id, void *da
         xEventGroupClearBits(s_events, BIT_FAIL);
         ESP_LOGI(TAG, "got IP %s", s_ip);
         start_sntp();
-        if (!s_portal) web_server_start();
     }
 }
 
@@ -150,6 +150,10 @@ static esp_err_t wifi_connect_all(int timeout_ms)
     if (timeout_ms < 4000) timeout_ms = 4000;
     if (xSemaphoreTake(s_connect_mutex, pdMS_TO_TICKS(30000)) != pdTRUE) {
         return ESP_ERR_TIMEOUT;
+    }
+    if (s_portal) {
+        xSemaphoreGive(s_connect_mutex);
+        return ESP_ERR_INVALID_STATE;
     }
 
     s_connecting = true;
@@ -182,6 +186,7 @@ static esp_err_t wifi_connect_all(int timeout_ms)
 
         esp_wifi_disconnect();
         vTaskDelay(pdMS_TO_TICKS(120));
+        if (s_portal) break;
         xEventGroupClearBits(s_events, BIT_CONNECTED | BIT_FAIL);
 
         wifi_config_t wc;
@@ -196,9 +201,10 @@ static esp_err_t wifi_connect_all(int timeout_ms)
         }
 
         EventBits_t bits = xEventGroupWaitBits(s_events, BIT_CONNECTED | BIT_FAIL,
-                                               pdFALSE, pdFALSE,
-                                               pdMS_TO_TICKS(timeout_ms));
+                                                pdFALSE, pdFALSE,
+                                                pdMS_TO_TICKS(timeout_ms));
         s_attempt_active = false;
+        if (s_portal) break;
         if (bits & BIT_CONNECTED) {
             copy_str(s_ssid, sizeof(s_ssid), nets[i].ssid);
             config_mark_wifi_connected(nets[i].ssid);
@@ -231,7 +237,7 @@ static void wifi_reconnect_task(void *arg)
         vTaskDelay(pdMS_TO_TICKS(1200));
         while (!s_portal && !wifi_manager_connected()) {
             esp_err_t err = wifi_connect_all(10000);
-            if (err == ESP_OK) break;
+            if (err == ESP_OK || err == ESP_ERR_NOT_FOUND) break;
             ESP_LOGW(TAG, "reconnect failed, retrying all saved networks in 15 s");
             for (int i = 0; i < 150 && !s_portal; i++) {
                 vTaskDelay(pdMS_TO_TICKS(100));
@@ -255,6 +261,7 @@ esp_err_t wifi_manager_init(void)
 
     wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
     ESP_ERROR_CHECK(esp_wifi_init(&cfg));
+    ESP_ERROR_CHECK(esp_wifi_set_storage(WIFI_STORAGE_RAM));
     ESP_ERROR_CHECK(esp_event_handler_register(WIFI_EVENT, ESP_EVENT_ANY_ID, event_handler, NULL));
     ESP_ERROR_CHECK(esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP, event_handler, NULL));
 
@@ -301,40 +308,58 @@ esp_err_t wifi_manager_start_portal(void)
 {
     if (s_portal) return ESP_OK;
     s_portal = true;
-    web_server_stop();
+    xEventGroupSetBits(s_events, BIT_FAIL);
+    if (xSemaphoreTake(s_connect_mutex, pdMS_TO_TICKS(12000)) != pdTRUE) {
+        s_portal = false;
+        return ESP_ERR_TIMEOUT;
+    }
+
+    /* Start Wi-Fi before generating the PSK so the hardware RNG has RF entropy. */
+    esp_err_t err = ESP_OK;
+    if (!s_wifi_started) {
+        err = esp_wifi_set_mode(WIFI_MODE_STA);
+        if (err == ESP_OK) err = esp_wifi_start();
+        s_wifi_started = err == ESP_OK;
+    }
+    if (err == ESP_OK) web_random_hex(s_ap_pass, sizeof(s_ap_pass));
 
     wifi_config_t ap = {0};
     copy_str((char *)ap.ap.ssid, sizeof(ap.ap.ssid), s_ap_ssid);
     ap.ap.ssid_len = strlen(s_ap_ssid);
     copy_str((char *)ap.ap.password, sizeof(ap.ap.password), s_ap_pass);
     ap.ap.channel = 6;
-    ap.ap.max_connection = 4;
+    ap.ap.max_connection = 2;
     ap.ap.authmode = WIFI_AUTH_WPA2_PSK;
     ap.ap.pmf_cfg.required = false;
 
-    esp_wifi_stop();
-    esp_wifi_set_mode(WIFI_MODE_APSTA);
-    esp_wifi_set_config(WIFI_IF_AP, &ap);
-    esp_wifi_start();
-    s_wifi_started = true;
-    esp_wifi_set_ps(WIFI_PS_NONE);
-
-    esp_err_t err = portal_start(s_ap_ssid, s_ap_pass);
-    ESP_LOGI(TAG, "provisioning AP \"%s\" password \"%s\" -> %s",
-             s_ap_ssid, s_ap_pass, esp_err_to_name(err));
+    if (err == ESP_OK) err = esp_wifi_stop();
+    s_wifi_started = false;
+    xEventGroupClearBits(s_events, BIT_CONNECTED | BIT_FAIL);
+    if (err == ESP_OK) err = esp_wifi_set_mode(WIFI_MODE_APSTA);
+    if (err == ESP_OK) err = esp_wifi_set_config(WIFI_IF_AP, &ap);
+    if (err == ESP_OK) {
+        err = esp_wifi_start();
+        s_wifi_started = err == ESP_OK;
+    }
+    if (err == ESP_OK) err = portal_start(s_ap_ssid);
+    xSemaphoreGive(s_connect_mutex);
+    if (err != ESP_OK) wifi_manager_stop_portal();
+    ESP_LOGI(TAG, "provisioning AP \"%s\" -> %s", s_ap_ssid, esp_err_to_name(err));
     return err;
 }
 
 void wifi_manager_stop_portal(void)
 {
     if (!s_portal) return;
-    s_portal = false;
+    xSemaphoreTake(s_connect_mutex, portMAX_DELAY);
     portal_stop();
-    esp_wifi_stop();
+    if (s_wifi_started) esp_wifi_stop();
     esp_wifi_set_mode(WIFI_MODE_STA);
-    esp_wifi_start();
-    s_wifi_started = true;
-    esp_wifi_set_ps(WIFI_PS_NONE);
+    s_wifi_started = esp_wifi_start() == ESP_OK;
+    if (s_wifi_started) esp_wifi_set_ps(WIFI_PS_NONE);
+    s_ap_pass[0] = '\0';
+    s_portal = false;
+    xSemaphoreGive(s_connect_mutex);
     if (s_reconnect_task) xTaskNotifyGive(s_reconnect_task);
     ESP_LOGI(TAG, "provisioning AP stopped, returning to station mode");
 }

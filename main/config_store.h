@@ -24,15 +24,28 @@ esp_err_t config_remove_wifi_network(const char *ssid);
 bool config_get_wifi(char *ssid, size_t ssid_len, char *pass, size_t pass_len);
 esp_err_t config_set_wifi(const char *ssid, const char *pass);
 
-/* NetEase cookie: NVS value overrides the cookie embedded at build time. */
-const char *config_get_cookie(void);
+/* NetEase credentials are stored in NVS. */
+bool config_get_cookie(char *out, size_t out_len);
+bool config_has_cookie(void);
+uint32_t config_cookie_generation(void);
+bool config_cookie_normalize(const char *in, char *out, size_t out_len);
 esp_err_t config_set_cookie(const char *cookie);
 esp_err_t config_clear_cookie(void);
-void config_cookie_normalize(const char *in, char *out, size_t out_len);
 
 /* Player settings */
 int  config_get_volume(void);
 void config_set_volume(int volume);
+int  config_get_brightness(void);
+void config_set_brightness(int brightness);
+enum {
+    QUALITY_STANDARD = 0,
+    QUALITY_EXHIGH,
+    QUALITY_LOSSLESS,
+    QUALITY_JYEFFECT,
+    QUALITY_JYMASTER,
+    QUALITY_COUNT,
+};
+
 int  config_get_quality(void);
 void config_set_quality(int quality);
 const char *config_quality_name(int quality);

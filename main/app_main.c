@@ -45,6 +45,7 @@ void app_main(void)
     bool sd_ok = (sd_card_init() == ESP_OK);
 
     if (display_init() == ESP_OK) {
+        display_set_backlight(config_get_brightness());
         ui_lvgl_init();
         s_ui = true;
         boot_status(sd_ok ? "SD 卡已挂载，正在启动…" : "未检测到 SD 卡，继续启动…");
@@ -63,12 +64,9 @@ void app_main(void)
         wifi_manager_wait_time(8000);
     }
     if (err != ESP_OK) {
-        ESP_LOGW(TAG, "Wi-Fi unavailable, starting silent provisioning portal");
+        ESP_LOGW(TAG, "Wi-Fi unavailable, opening provisioning");
         if (wifi_manager_start_portal() == ESP_OK) {
             boot_status("无网络，已开启配网热点");
-            boot_status("热点 %s  密码 %s", wifi_manager_ap_ssid(),
-                        wifi_manager_ap_pass());
-            vTaskDelay(pdMS_TO_TICKS(3000));
         }
     }
     ui_boot_done();

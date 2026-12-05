@@ -12,6 +12,7 @@
 #include "download.h"
 #include "cover_cache.h"
 #include "debug_shell.h"
+#include "display.h"
 #include "usb_otg.h"
 #include "esp_log.h"
 #include "esp_timer.h"
@@ -38,6 +39,12 @@ static QueueHandle_t s_player_events;
 static QueueHandle_t s_net_results;
 static QueueHandle_t s_debug_q;
 static uint32_t s_load_seq = 1;
+static uint32_t s_cookie_generation;
+static uint32_t s_web_session;
+static uint32_t s_web_qr_seq;
+static int64_t s_web_poll_ms;
+static uint32_t s_metadata_seq;
+static uint32_t s_play_request;
 static bool s_playlists_loading;
 static bool s_playlists_waiting;
 static bool s_like_pending;
@@ -49,6 +56,8 @@ typedef enum {
 } pending_t;
 static pending_t s_pending;
 static portMUX_TYPE s_account_lock = portMUX_INITIALIZER_UNLOCKED;
+
+#define LOGOUT_HOLD_MS 1500
 
 static int64_t now_ms(void)
 {
@@ -117,27 +126,44 @@ static void open_local_library(void)
         toast("未检测到 SD 卡");
         return;
     }
-    local_media_free(s_app.local_files);
-    s_app.local_files = NULL;
-    s_app.n_local = local_media_scan(&s_app.local_files);
-    s_app.local_sel = 0;
-    s_app.local_top = 0;
-    if (s_app.n_local <= 0) {
+    if (!s_app.local_mode || s_app.n_local == 0) {
+        local_media_free(s_app.local_files);
         s_app.local_files = NULL;
-        toast("SD 卡中没有 MP3/FLAC 文件");
-        return;
+        s_app.n_local = local_media_scan(&s_app.local_files);
+        s_app.local_sel = 0;
+        s_app.local_top = 0;
     }
     s_app.screen = SCR_LOCAL;
     s_app.dirty = true;
 }
 
-static void play_local_at(int index)
+static void schedule_track_metadata(void)
 {
-    if (!s_app.local_files || index < 0 || index >= s_app.n_local) return;
+    lyrics_clear();
+    cover_cache_clear();
+    s_metadata_seq++;
+    s_app.meta_pending = true;
+    s_app.meta_cover_pending = !s_app.local_mode;
+    s_app.meta_due_ms = now_ms() + 250;
+    s_app.tick = 0;
+    s_app.dirty = true;
+}
+
+static bool play_local_at(int index)
+{
+    if (!sd_card_is_mounted()) {
+        toast("未检测到 SD 卡");
+        return false;
+    }
+    if (!s_app.local_files || index < 0 || index >= s_app.n_local) return false;
     local_file_t *f = &s_app.local_files[index];
+    ne_track_t *track = psram_alloc(sizeof(*track));
+    if (!track) {
+        toast("内存不足");
+        return false;
+    }
     heap_caps_free(s_app.queue);
-    s_app.queue = psram_alloc(sizeof(ne_track_t));
-    if (!s_app.queue) return;
+    s_app.queue = track;
     memset(s_app.queue, 0, sizeof(ne_track_t));
     snprintf(s_app.queue[0].name, sizeof(s_app.queue[0].name), "%.*s",
              (int)sizeof(s_app.queue[0].name) - 1, f->name);
@@ -150,37 +176,13 @@ static void play_local_at(int index)
     s_app.q_index = 0;
     s_app.local_mode = true;
     s_app.local_index = index;
-    lyrics_clear();
-    cover_cache_clear();
     ESP_LOGI(TAG, "local play %s", f->path);
     ESP_LOGI(TAG, "local tags: title=%s artist=%s album=%s dur=%u rate=%u bits=%u ch=%u",
              f->name, f->artist, f->album, (unsigned)f->duration_ms,
              (unsigned)f->sample_rate, f->bits, f->channels);
-    player_play_file(f->path, f->duration_ms, f->sample_rate, f->bits, f->channels);
-
-    /* Switch the screen before parsing a potentially huge embedded cover;
-     * otherwise the old song stays visible for several seconds.  The music
-     * icon fills the artwork while the cover is being prepared. */
-    goto_now();
-    ui_draw(&s_app);
-
-    /* Embedded metadata is parsed both for MP3 (ID3v2) and FLAC (Vorbis
-     * comments / PICTURE).  A sidecar .lrc remains the last fallback. */
-    char *embedded_lyrics = NULL;
-    if (local_media_load_lyrics(f->path, &embedded_lyrics, NULL)) {
-        lyrics_load_text(embedded_lyrics, f->duration_ms);
-        heap_caps_free(embedded_lyrics);
-    } else {
-        char lrc[640];
-        local_media_make_lrc_path(f->path, lrc, sizeof(lrc));
-        lyrics_load_file(lrc);
-    }
-
-    char embedded_cover[128];
-    if (local_media_extract_cover(f->path, embedded_cover, sizeof(embedded_cover))) {
-        cover_cache_set_file(embedded_cover);
-    }
-    s_app.dirty = true;
+    s_play_request = player_play_file(f->path, f->duration_ms, f->sample_rate, f->bits, f->channels);
+    schedule_track_metadata();
+    return true;
 }
 
 static void apply_volume(int v)
@@ -195,26 +197,33 @@ static void apply_volume(int v)
     s_app.dirty = true;
 }
 
-static void cycle_quality(int dir)
+static void apply_brightness(int value)
 {
-    int q = (s_app.quality + dir + 5) % 5;
-    s_app.quality = q;
-    config_set_quality(q);
-    toast("音质: %s (下一首)", config_quality_name(q));
+    if (value < 20) value = 20;
+    if (value > 100) value = 100;
+    if (value == s_app.brightness) return;
+    s_app.brightness = value;
+    display_set_backlight(value);
+    config_set_brightness(value);
     s_app.dirty = true;
 }
 
-static void schedule_current_lyrics(void)
+static void cycle_quality(int dir)
 {
-    if (s_app.local_mode) return;   /* local files are loaded synchronously */
-    /* Never show the previous track's artwork/lyrics under a new title
-     * while the network fetch is in flight.  The music-note placeholder is
-     * shown until the new cover arrives. */
-    lyrics_clear();
-    cover_cache_clear();
+    int q = (s_app.quality + dir + QUALITY_COUNT) % QUALITY_COUNT;
+    s_app.quality = q;
+    config_set_quality(q);
+    toast("最高音质: %s (下一首)", config_quality_name(q));
     s_app.dirty = true;
-    s_app.meta_pending = true;
-    s_app.meta_due_ms = now_ms() + 4000;
+}
+
+static void play_online_at(int index)
+{
+    s_app.q_index = index;
+    const ne_track_t *track = &s_app.queue[index];
+    s_play_request = player_play(track->id, track->duration_ms, s_app.quality);
+    schedule_track_metadata();
+    ESP_LOGI(TAG, "play %s", track->name);
 }
 
 static void start_queue(int index)
@@ -232,31 +241,22 @@ static void start_queue(int index)
     heap_caps_free(s_app.queue);
     s_app.queue = q;
     s_app.n_queue = s_app.n_tracks;
-    s_app.q_index = index;
     s_app.local_mode = false;
     goto_now();
-    player_play(s_app.queue[index].id, s_app.queue[index].duration_ms, s_app.quality);
-    schedule_current_lyrics();
-    ESP_LOGI(TAG, "play %s", s_app.queue[index].name);
+    play_online_at(index);
 }
 
 static void skip_track(int dir)
 {
     if (s_app.local_mode && s_app.n_local > 0) {
-        s_app.local_index = (s_app.local_index + dir + s_app.n_local) % s_app.n_local;
-        play_local_at(s_app.local_index);
+        play_local_at((s_app.local_index + dir + s_app.n_local) % s_app.n_local);
         return;
     }
     if (s_app.n_queue == 0) {
         toast("播放队列为空");
         return;
     }
-    s_app.q_index = (s_app.q_index + dir + s_app.n_queue) % s_app.n_queue;
-    player_play(s_app.queue[s_app.q_index].id, s_app.queue[s_app.q_index].duration_ms,
-                s_app.quality);
-    schedule_current_lyrics();
-    s_app.tick = 0;
-    goto_now();
+    play_online_at((s_app.q_index + dir + s_app.n_queue) % s_app.n_queue);
 }
 
 static void toggle_play(void)
@@ -270,13 +270,17 @@ static void toggle_play(void)
         if (s_app.local_mode && s_app.n_local > 0) {
             play_local_at(s_app.local_index);
         } else {
-            player_play(s_app.queue[s_app.q_index].id, s_app.queue[s_app.q_index].duration_ms,
-                        s_app.quality);
+            play_online_at(s_app.q_index);
         }
     } else {
-        player_toggle_pause();
+        uint32_t before = player_get_request_id();
+        uint32_t request = player_toggle_pause();
+        if (request != before) {
+            s_play_request = request;
+            schedule_track_metadata();
+        }
+        s_app.dirty = true;
     }
-    goto_now();
 }
 
 static void toggle_like(void)
@@ -304,6 +308,10 @@ static void post_account(void)
 {
     if (!wifi_manager_connected()) {
         toast("网络未连接");
+        return;
+    }
+    if (!config_has_cookie()) {
+        toast("请在设置中扫码登录");
         return;
     }
     net_req_t r = {.type = NET_ACCOUNT};
@@ -397,6 +405,36 @@ static void request_search(void)
     }
 }
 
+static void start_web_qr(void)
+{
+    net_req_t req = {.type = NET_LOGIN_QR_START, .seq = ++s_web_qr_seq};
+    s_app.web_qr_key[0] = '\0';
+    s_web_poll_ms = 0;
+    s_app.web_qr_status = net_request(&req) ? NE_QR_CREATING : NE_QR_FAILED;
+    s_app.dirty = true;
+}
+
+static void poll_web_qr(int64_t now)
+{
+    if (s_app.screen != SCR_WEB || !s_web_poll_ms || now < s_web_poll_ms) return;
+    net_req_t req = {.type = NET_LOGIN_QR_POLL, .seq = s_web_qr_seq};
+    snprintf(req.login_key, sizeof(req.login_key), "%s", s_app.web_qr_key);
+    s_web_poll_ms = net_request(&req) ? 0 : now + 500;
+}
+
+static void close_web_screen(const char *message)
+{
+    s_app.web_until_ms = 0;
+    s_app.web_code[0] = '\0';
+    s_app.web_qr_key[0] = '\0';
+    s_web_poll_ms = 0;
+    s_web_qr_seq++;
+    web_server_stop();
+    if (s_app.screen == SCR_WEB) s_app.screen = SCR_SETTINGS;
+    if (message) toast("%s", message);
+    s_app.dirty = true;
+}
+
 static void handle_back(void)
 {
     if (s_app.loading) {
@@ -409,6 +447,17 @@ static void handle_back(void)
         toast("已取消");
         return;
     }
+    player_state_t state = player_get_state();
+    bool high_rate = s_app.screen == SCR_NOW && state == PLAYER_PLAYING &&
+                     player_get_sample_rate() >= 96000;
+    if ((state == PLAYER_LOADING || state == PLAYER_BUFFERING || high_rate) && player_abort()) {
+        s_metadata_seq++;
+        s_app.meta_pending = false;
+        s_app.meta_cover_pending = false;
+        if (s_app.screen == SCR_NOW) s_app.dirty = true;
+        else toast("已暂停");
+        return;
+    }
     switch (s_app.screen) {
         case SCR_PLAYLISTS: s_app.screen = SCR_HOME; break;
         case SCR_TRACKS: s_app.screen = s_app.tracks_back; break;
@@ -416,10 +465,12 @@ static void handle_back(void)
         case SCR_NOW: s_app.screen = s_app.back_screen; break;
         case SCR_SETTINGS: s_app.screen = SCR_HOME; break;
         case SCR_INFO: s_app.screen = SCR_SETTINGS; break;
+        case SCR_WEB: close_web_screen("已关闭局域网管理"); break;
         case SCR_LOCAL: s_app.screen = SCR_HOME; break;
         case SCR_PORTAL: {
             wifi_manager_stop_portal();
             s_app.portal = false;
+            s_app.portal_pass[0] = '\0';
             screen_t back = s_app.portal_back;
             if (back == SCR_PORTAL || (int)back < 0) back = SCR_HOME;
             s_app.screen = back;
@@ -439,6 +490,7 @@ static bool home_item_needs_network(int item)
 
 static void enter_portal_screen(screen_t back)
 {
+    if (s_app.web_until_ms) close_web_screen(NULL);
     if (!wifi_manager_portal_active()) {
         if (wifi_manager_start_portal() != ESP_OK) {
             toast("配网热点开启失败");
@@ -470,7 +522,7 @@ static void activate_home(void)
                 }
             }
             if (!s_app.account_ok) {
-                toast("账号同步中，请稍候");
+                toast("请在设置中扫码登录或同步");
             } else if (s_app.n_playlists == 0) {
                 s_pending = PEND_LIKED;
                 request_playlists_user();
@@ -485,14 +537,14 @@ static void activate_home(void)
                 s_app.pl_top = 0;
                 s_app.dirty = true;
             } else if (!s_app.account_ok) {
-                toast("账号同步中，请稍候");
+                toast("请在设置中扫码登录或同步");
             } else {
                 s_pending = PEND_PLAYLISTS;
                 request_playlists_user();
             }
             break;
         case HOME_DAILY:
-            if (!s_app.account_ok) toast("Cookie 失效，请配网更新");
+            if (!s_app.account_ok) toast("请在设置中扫码登录或同步");
             else request_daily();
             break;
         case HOME_SEARCH:
@@ -505,8 +557,7 @@ static void activate_home(void)
             open_local_library();
             break;
         case HOME_NOW:
-            if (s_app.n_queue > 0) goto_now();
-            else toast("还没有播放歌曲");
+            goto_now();
             break;
         case HOME_SETTINGS:
             s_app.screen = SCR_SETTINGS;
@@ -517,19 +568,58 @@ static void activate_home(void)
     }
 }
 
+static void adjust_setting(int direction)
+{
+    switch (s_app.set_sel) {
+        case SET_QUALITY: cycle_quality(direction); break;
+        case SET_VOLUME: apply_volume(s_app.volume + direction * 5); break;
+        case SET_BRIGHTNESS: apply_brightness(s_app.brightness + direction * 10); break;
+        default: break;
+    }
+}
+
+static void set_logout_dialog(bool open)
+{
+    s_app.logout_confirm = open;
+    s_app.logout_selected = false;
+    s_app.logout_hold_start = 0;
+    s_app.logout_hold_pct = 0;
+    s_app.dirty = true;
+}
+
 static void activate_setting(void)
 {
     switch (s_app.set_sel) {
-        case 0: cycle_quality(1); break;
-        case 1: apply_volume(s_app.volume + 5); break;
-        case 2:
+        case SET_QUALITY:
+        case SET_VOLUME:
+        case SET_BRIGHTNESS:
+            adjust_setting(1);
+            break;
+        case SET_WIFI:
             enter_portal_screen(SCR_SETTINGS);
             break;
-        case 3:
+        case SET_WEB: {
+            if (!wifi_manager_connected()) {
+                toast("请先连接 Wi-Fi");
+                break;
+            }
+            int64_t deadline = now_ms() + WEB_SESSION_MS;
+            if (web_server_start(s_app.web_code, deadline, ++s_web_session) != ESP_OK) {
+                s_app.web_code[0] = '\0';
+                toast("管理服务开启失败");
+                break;
+            }
+            s_app.web_until_ms = deadline;
+            s_app.screen = SCR_WEB;
+            start_web_qr();
+            break;
+        }
+        case SET_ACCOUNT:
             post_account();
             break;
-        case 4:
-            if (s_app.n_queue == 0 || s_app.q_index >= s_app.n_queue) {
+        case SET_DOWNLOAD:
+            if (s_app.local_mode || s_app.n_queue == 0 || s_app.q_index < 0 ||
+                s_app.q_index >= s_app.n_queue || s_app.queue[s_app.q_index].id <= 0) {
                 toast("没有可下载的歌曲");
             } else if (!sd_card_is_mounted()) {
                 toast("未检测到 SD 卡");
@@ -541,24 +631,18 @@ static void activate_setting(void)
                 toast("下载启动失败");
             }
             break;
-        case 5:
-            s_app.logout_confirm = true;
-            s_app.logout_hold_start = 0;
-            s_app.logout_hold_pct = 0;
-            s_app.dirty = true;
+        case SET_LOGOUT:
+            set_logout_dialog(true);
             break;
-        case 6:
+        case SET_INFO:
             s_app.screen = SCR_INFO;
-            s_app.back_screen = SCR_SETTINGS;
             s_app.dirty = true;
             break;
     }
 }
 
-static void do_logout(void)
+static void reset_cloud_state(void)
 {
-    config_clear_cookie();
-    player_stop();
     portENTER_CRITICAL(&s_account_lock);
     memset(&s_app.account, 0, sizeof(s_app.account));
     s_app.account_ok = false;
@@ -569,15 +653,15 @@ static void do_logout(void)
     heap_caps_free(s_app.liked);
     s_app.liked = NULL;
     s_app.n_liked = 0;
-    heap_caps_free(s_app.queue);
-    s_app.queue = NULL;
-    s_app.n_queue = 0;
-    s_app.q_index = 0;
-    local_media_free(s_app.local_files);
-    s_app.local_files = NULL;
-    s_app.n_local = 0;
-    s_app.local_index = 0;
-    s_app.local_mode = false;
+    if (!s_app.local_mode) {
+        if (s_app.n_queue) player_stop();
+        heap_caps_free(s_app.queue);
+        s_app.queue = NULL;
+        s_app.n_queue = 0;
+        s_app.q_index = 0;
+        lyrics_clear();
+        cover_cache_clear();
+    }
     heap_caps_free(s_app.tracks);
     s_app.tracks = NULL;
     s_app.n_tracks = 0;
@@ -588,16 +672,28 @@ static void do_logout(void)
     s_playlists_waiting = false;
     s_playlists_loading = false;
     s_like_pending = false;
-    s_app.logout_confirm = false;
-    s_app.meta_pending = false;
-    s_app.logout_hold_start = 0;
-    s_app.logout_hold_pct = 0;
-    s_app.screen = SCR_HOME;
+    if (!s_app.local_mode) {
+        s_app.meta_pending = false;
+        s_app.meta_cover_pending = false;
+        s_metadata_seq++;
+    }
+    if (s_app.screen == SCR_TRACKS || s_app.screen == SCR_PLAYLISTS) s_app.screen = SCR_HOME;
     s_app.dirty = true;
-    toast("已退出登录，Cookie 已永久清除");
 }
 
-#define LIST_VISIBLE 6
+static void do_logout(void)
+{
+    if (s_app.web_until_ms) close_web_screen(NULL);
+    set_logout_dialog(false);
+    if (config_clear_cookie() != ESP_OK) {
+        toast("退出失败，请重试");
+        return;
+    }
+    s_cookie_generation = config_cookie_generation();
+    reset_cloud_state();
+    s_app.screen = SCR_HOME;
+    toast("已退出登录");
+}
 
 static void list_follow(int sel, int *top, int count)
 {
@@ -652,25 +748,27 @@ static void handle_input_event(const input_event_t *ev)
     }
 
     if (s_app.logout_confirm) {
-        if (ev->key == KEY_CENTER) {
-            if (ev->action == INPUT_PRESS) {
-                s_app.logout_hold_start = now_ms();
-                s_app.logout_hold_pct = 0;
-                s_app.dirty = true;
-            } else if (ev->action == INPUT_RELEASE) {
-                if (s_app.logout_hold_pct >= 100) {
-                    do_logout();
-                } else {
+        int64_t event_time = ev->time_ms ? ev->time_ms : now_ms();
+        if (s_app.logout_hold_start && event_time - s_app.logout_hold_start >= LOGOUT_HOLD_MS) return;
+        if (ev->key == KEY_CENTER && ev->action == INPUT_RELEASE) {
+            s_app.logout_hold_start = 0;
+            s_app.logout_hold_pct = 0;
+            s_app.dirty = true;
+        } else if (ev->action == INPUT_PRESS) {
+            if (ev->key == KEY_BACK || (ev->key == KEY_CENTER && !s_app.logout_selected)) {
+                set_logout_dialog(false);
+            } else if (ev->key == KEY_LEFT || ev->key == KEY_RIGHT) {
+                bool selected = ev->key == KEY_RIGHT;
+                if (s_app.logout_selected != selected) {
+                    s_app.logout_selected = selected;
                     s_app.logout_hold_start = 0;
                     s_app.logout_hold_pct = 0;
                     s_app.dirty = true;
                 }
+            } else if (ev->key == KEY_CENTER) {
+                s_app.logout_hold_start = event_time;
+                s_app.dirty = true;
             }
-        } else if (ev->key == KEY_BACK && ev->action != INPUT_RELEASE) {
-            s_app.logout_confirm = false;
-            s_app.logout_hold_start = 0;
-            s_app.logout_hold_pct = 0;
-            s_app.dirty = true;
         }
         return;
     }
@@ -682,17 +780,25 @@ static void handle_input_event(const input_event_t *ev)
         case KEY_PLAY: toggle_play(); return;
         case KEY_PREV: skip_track(-1); return;
         case KEY_NEXT: skip_track(1); return;
-        case KEY_FAV: toggle_like(); return;
+        case KEY_FAV:
+            if (s_app.screen == SCR_NOW && !s_app.local_mode) toggle_like();
+            return;
         default: break;
     }
 
     switch (s_app.screen) {
         case SCR_HOME:
             if (ev->key == KEY_UP) {
-                if (s_app.home_sel > 0) s_app.home_sel--;
+                if (s_app.home_sel >= 2) s_app.home_sel -= 2;
             } else if (ev->key == KEY_DOWN) {
-                if (s_app.home_sel < HOME_COUNT - 1) s_app.home_sel++;
-            } else if (ev->key == KEY_CENTER || ev->key == KEY_RIGHT) {
+                if (s_app.home_sel < HOME_SETTINGS - 2) s_app.home_sel += 2;
+                else s_app.home_sel = HOME_SETTINGS;
+            } else if (ev->key == KEY_LEFT && s_app.home_sel % 2 == 1) {
+                s_app.home_sel--;
+            } else if (ev->key == KEY_RIGHT && s_app.home_sel < HOME_SETTINGS &&
+                       s_app.home_sel % 2 == 0) {
+                s_app.home_sel++;
+            } else if (ev->key == KEY_CENTER) {
                 activate_home();
             }
             break;
@@ -733,8 +839,7 @@ static void handle_input_event(const input_event_t *ev)
             } else if (ev->key == KEY_DOWN) {
                 if (s_app.local_sel + 1 < s_app.n_local) s_app.local_sel++;
             } else if (ev->key == KEY_CENTER || ev->key == KEY_RIGHT) {
-                s_app.local_index = s_app.local_sel;
-                play_local_at(s_app.local_sel);
+                if (play_local_at(s_app.local_sel)) goto_now();
             } else if (ev->key == KEY_LEFT) {
                 s_app.screen = SCR_HOME;
             }
@@ -750,23 +855,26 @@ static void handle_input_event(const input_event_t *ev)
             } else if (ev->key == KEY_RIGHT && !rep) {
                 skip_track(1);
             } else if (ev->key == KEY_CENTER && !rep) {
-                player_toggle_pause();
-                s_app.dirty = true;
+                toggle_play();
             }
             break;
         case SCR_SETTINGS:
             if (ev->key == KEY_UP) {
                 if (s_app.set_sel > 0) s_app.set_sel--;
             } else if (ev->key == KEY_DOWN) {
-                if (s_app.set_sel < 6) s_app.set_sel++;
+                if (s_app.set_sel < SET_COUNT - 1) s_app.set_sel++;
             } else if (ev->key == KEY_LEFT) {
-                if (s_app.set_sel == 0) cycle_quality(-1);
-                else if (s_app.set_sel == 1) apply_volume(s_app.volume - 5);
+                adjust_setting(-1);
             } else if (ev->key == KEY_RIGHT) {
-                if (s_app.set_sel == 0) cycle_quality(1);
-                else if (s_app.set_sel == 1) apply_volume(s_app.volume + 5);
+                adjust_setting(1);
             } else if (ev->key == KEY_CENTER) {
                 activate_setting();
+            }
+            list_follow(s_app.set_sel, &s_app.set_top, SET_COUNT);
+            break;
+        case SCR_WEB:
+            if (ev->key == KEY_CENTER && !rep && s_app.web_qr_status != NE_QR_CREATING) {
+                start_web_qr();
             }
             break;
         default:
@@ -781,7 +889,7 @@ static void take_playlists(net_result_t *res)
     s_app.playlists = res->playlists;
     s_app.n_playlists = res->count;
     res->playlists = NULL;
-    if (s_app.pl_sel >= s_app.n_playlists) s_app.pl_sel = s_app.n_playlists ? 0 : 0;
+    if (s_app.pl_sel >= s_app.n_playlists) s_app.pl_sel = 0;
     list_follow(s_app.pl_sel, &s_app.pl_top, s_app.n_playlists);
     s_playlists_loading = false;
 
@@ -807,34 +915,91 @@ static void take_playlists(net_result_t *res)
     s_app.dirty = true;
 }
 
-static void handle_net_result(net_result_t *res)
+static void take_account(const ne_account_t *account)
 {
-    bool authed = config_get_cookie()[0] != 0;
-    if (!authed && (res->type == NET_ACCOUNT || res->type == NET_PLAYLISTS ||
-                    res->type == NET_LIKED_IDS || res->type == NET_LIKE ||
-                    res->type == NET_TRACKS || res->type == NET_DAILY)) {
-        if (res->type == NET_ACCOUNT) {
-            portENTER_CRITICAL(&s_account_lock);
-            s_app.account_ok = false;
-            portEXIT_CRITICAL(&s_account_lock);
+    portENTER_CRITICAL(&s_account_lock);
+    s_app.account = *account;
+    s_app.account_ok = true;
+    portEXIT_CRITICAL(&s_account_lock);
+    toast("账号已同步: %s", account->nickname);
+    request_playlists_boot();
+    request_liked_boot();
+}
+
+static esp_err_t save_login(const char *cookie)
+{
+    esp_err_t err = config_set_cookie(cookie);
+    if (err != ESP_OK) return err;
+    s_cookie_generation = config_cookie_generation();
+    reset_cloud_state();
+    s_web_qr_seq++;
+    s_web_poll_ms = 0;
+    s_app.web_qr_key[0] = '\0';
+    s_app.web_qr_status = NE_QR_CONFIRMED;
+    return ESP_OK;
+}
+
+static void handle_web_login_result(const net_result_t *res)
+{
+    if (s_app.screen != SCR_WEB || now_ms() >= s_app.web_until_ms || !wifi_manager_connected()) return;
+    if (res->type == NET_LOGIN_COOKIE) {
+        if (res->seq != s_web_session) return;
+        if (res->err != ESP_OK) {
+            web_server_cookie_result(WEB_COOKIE_INVALID);
+        } else if (save_login(res->login_cookie) != ESP_OK) {
+            web_server_cookie_result(WEB_COOKIE_SAVE_FAILED);
+        } else {
+            take_account(&res->account);
+            web_server_cookie_result(WEB_COOKIE_SYNCED);
         }
         return;
     }
+    if (res->seq != s_web_qr_seq) return;
+    if (res->type == NET_LOGIN_QR_START) {
+        if (res->err == ESP_OK) {
+            snprintf(s_app.web_qr_key, sizeof(s_app.web_qr_key), "%s", res->login_key);
+        }
+        s_app.web_qr_status = res->err == ESP_OK ? NE_QR_WAITING : NE_QR_FAILED;
+    } else {
+        s_app.web_qr_status = res->login_code;
+    }
+    if (s_app.web_qr_status == NE_QR_WAITING || s_app.web_qr_status == NE_QR_SCANNED) {
+        s_web_poll_ms = now_ms() + 2200;
+    } else {
+        s_app.web_qr_key[0] = '\0';
+        if (s_app.web_qr_status == NE_QR_CONFIRMED) {
+            if (save_login(res->login_cookie) == ESP_OK) post_account();
+            else {
+                s_app.web_qr_status = NE_QR_FAILED;
+                toast("登录凭据保存失败");
+            }
+        }
+    }
+    s_app.dirty = true;
+}
+
+static void handle_net_result(net_result_t *res)
+{
+    bool web_login = res->type == NET_LOGIN_QR_START || res->type == NET_LOGIN_QR_POLL ||
+                     res->type == NET_LOGIN_COOKIE;
+    if (!web_login && res->type != NET_LOCAL_METADATA && res->cookie_generation != s_cookie_generation) return;
     switch (res->type) {
+        case NET_LOGIN_QR_START:
+        case NET_LOGIN_QR_POLL:
+        case NET_LOGIN_COOKIE:
+            handle_web_login_result(res);
+            break;
         case NET_ACCOUNT:
             if (res->err != ESP_OK) {
                 portENTER_CRITICAL(&s_account_lock);
                 s_app.account_ok = false;
                 portEXIT_CRITICAL(&s_account_lock);
-                toast("Cookie 失效，请配网更新");
+                if (s_app.screen == SCR_WEB && s_app.web_qr_status == NE_QR_CONFIRMED) {
+                    s_app.web_qr_status = NE_QR_FAILED;
+                }
+                toast("账号同步失败，请重新扫码");
             } else {
-                portENTER_CRITICAL(&s_account_lock);
-                s_app.account = res->account;
-                s_app.account_ok = true;
-                portEXIT_CRITICAL(&s_account_lock);
-                toast("账号已同步: %s", s_app.account.nickname);
-                request_playlists_boot();
-                request_liked_boot();
+                take_account(&res->account);
             }
             break;
         case NET_PLAYLISTS:
@@ -889,30 +1054,39 @@ static void handle_net_result(net_result_t *res)
             }
             break;
         case NET_LYRICS:
-            ESP_LOGI(TAG, "metadata lyrics lines=%d", res->count);
-            s_app.dirty = true;
+            if (res->seq == s_metadata_seq && res->err == ESP_OK) {
+                lyrics_load_remote(res->lyrics.lrc, res->lyrics.yrc);
+                s_app.dirty = true;
+            }
             break;
         case NET_COVER:
-            s_app.dirty = true;
+            if (res->seq == s_metadata_seq && res->err == ESP_OK &&
+                cover_cache_take_image(&res->cover)) {
+                s_app.dirty = true;
+            }
+            break;
+        case NET_LOCAL_METADATA:
+            if (res->seq == s_metadata_seq && s_app.local_mode && !s_app.otg_active &&
+                sd_card_is_mounted() && res->card_generation == sd_card_mount_generation()) {
+                if (res->local_lyrics) lyrics_load_text(res->local_lyrics, s_app.queue[0].duration_ms);
+                cover_cache_take_image(&res->cover);
+                s_app.dirty = true;
+            }
             break;
     }
 }
 
 static void handle_player_event(player_event_t ev)
 {
-    switch (ev) {
+    if (ev.request != s_play_request || ev.request != player_get_request_id()) return;
+    switch (ev.type) {
         case PLAYER_EVT_FINISHED:
             if (s_app.local_mode && s_app.n_local > 0) {
-                s_app.local_index = (s_app.local_index + 1) % s_app.n_local;
-                play_local_at(s_app.local_index);
+                play_local_at((s_app.local_index + 1) % s_app.n_local);
                 break;
             }
             if (s_app.n_queue > 0 && s_app.q_index + 1 < s_app.n_queue) {
-                s_app.q_index++;
-                player_play(s_app.queue[s_app.q_index].id,
-                            s_app.queue[s_app.q_index].duration_ms, s_app.quality);
-                schedule_current_lyrics();
-                s_app.tick = 0;
+                play_online_at(s_app.q_index + 1);
                 toast("下一首: %s", s_app.queue[s_app.q_index].name);
             } else {
                 toast("播放结束");
@@ -923,20 +1097,19 @@ static void handle_player_event(player_event_t ev)
              * requested quality is a preference, not a hard requirement. */
             ESP_LOGI(TAG, "player error (no popup): %s", player_get_error());
             break;
-        case PLAYER_EVT_STOPPED:
-            break;
     }
     s_app.dirty = true;
 }
 
 static void debug_start_song(int64_t id, const char *cover)
 {
-    heap_caps_free(s_app.queue);
-    s_app.queue = psram_alloc(sizeof(ne_track_t));
-    if (!s_app.queue) {
+    ne_track_t *track = psram_alloc(sizeof(*track));
+    if (!track) {
         ESP_LOGE(TAG, "DBG no memory for test track");
         return;
     }
+    heap_caps_free(s_app.queue);
+    s_app.queue = track;
     memset(s_app.queue, 0, sizeof(ne_track_t));
     s_app.queue[0].id = id;
     snprintf(s_app.queue[0].name, sizeof(s_app.queue[0].name), "串口调试 %lld",
@@ -948,8 +1121,7 @@ static void debug_start_song(int64_t id, const char *cover)
     s_app.q_index = 0;
     s_app.local_mode = false;
     goto_now();
-    player_play(id, 0, s_app.quality);
-    schedule_current_lyrics();
+    play_online_at(0);
     ESP_LOGI(TAG, "DBG start song %lld cover=%s", (long long)id,
              cover && cover[0] ? cover : "(none)");
 }
@@ -976,8 +1148,9 @@ static void debug_select(int index)
             break;
         case SCR_SETTINGS:
             if (index < 0) index = 0;
-            if (index > 6) index = 6;
+            if (index >= SET_COUNT) index = SET_COUNT - 1;
             s_app.set_sel = index;
+            list_follow(s_app.set_sel, &s_app.set_top, SET_COUNT);
             break;
         case SCR_LOCAL:
             if (index < 0) index = 0;
@@ -991,6 +1164,8 @@ static void debug_select(int index)
     s_app.dirty = true;
 }
 
+static void debug_print_status(void);
+
 static void handle_debug_cmd(const app_debug_cmd_t *c)
 {
     switch (c->type) {
@@ -1002,6 +1177,7 @@ static void handle_debug_cmd(const app_debug_cmd_t *c)
             break;
         case APP_DBG_SCREEN:
             if (c->index >= 0 && c->index <= SCR_LOCAL) {
+                if (s_app.web_until_ms) close_web_screen(NULL);
                 s_app.screen = (screen_t)c->index;
                 s_app.dirty = true;
             }
@@ -1015,21 +1191,16 @@ static void handle_debug_cmd(const app_debug_cmd_t *c)
         case APP_DBG_PORTAL_STOP:
             wifi_manager_stop_portal();
             s_app.portal = false;
+            s_app.portal_pass[0] = '\0';
             s_app.screen = s_app.portal_back;
             if (s_app.screen == SCR_PORTAL) s_app.screen = SCR_HOME;
             s_app.dirty = true;
             break;
         case APP_DBG_LOGOUT_SHOW:
-            s_app.logout_confirm = true;
-            s_app.logout_hold_start = 0;
-            s_app.logout_hold_pct = 0;
-            s_app.dirty = true;
+            set_logout_dialog(true);
             break;
         case APP_DBG_LOGOUT_CANCEL:
-            s_app.logout_confirm = false;
-            s_app.logout_hold_start = 0;
-            s_app.logout_hold_pct = 0;
-            s_app.dirty = true;
+            set_logout_dialog(false);
             break;
         case APP_DBG_LOGOUT_CONFIRM:
             do_logout();
@@ -1046,7 +1217,7 @@ static void handle_debug_cmd(const app_debug_cmd_t *c)
                 ESP_LOGI(TAG, "colortest: stop");
             break;
         case APP_DBG_LYRICS: {
-            net_req_t r = {.type = NET_LYRICS, .id = c->id};
+            net_req_t r = {.type = NET_LYRICS, .id = c->id, .seq = s_metadata_seq};
             ESP_LOGI(TAG, "DBG lyrics queued id=%lld ok=%d",
                      (long long)c->id, net_request(&r) ? 1 : 0);
             break;
@@ -1055,13 +1226,14 @@ static void handle_debug_cmd(const app_debug_cmd_t *c)
             net_req_t r;
             memset(&r, 0, sizeof(r));
             r.type = NET_COVER;
+            r.seq = s_metadata_seq;
             snprintf(r.cover, sizeof(r.cover), "%.*s",
                      (int)sizeof(r.cover) - 1, c->cover);
             ESP_LOGI(TAG, "DBG cover queued ok=%d", net_request(&r) ? 1 : 0);
             break;
         }
         case APP_DBG_QUALITY:
-            if (c->index >= 0 && c->index <= 4) {
+            if (c->index >= 0 && c->index < QUALITY_COUNT) {
                 s_app.quality = c->index;
                 config_set_quality(c->index);
                 s_app.dirty = true;
@@ -1090,6 +1262,9 @@ static void handle_debug_cmd(const app_debug_cmd_t *c)
             s_app.otg_dismissed = true;
             s_app.dirty = true;
             break;
+        case APP_DBG_STATUS:
+            debug_print_status();
+            break;
         default:
             break;
     }
@@ -1103,8 +1278,14 @@ bool app_debug_send(const app_debug_cmd_t *cmd)
 
 void app_debug_print_status(void)
 {
+    const app_debug_cmd_t command = {.type = APP_DBG_STATUS};
+    app_debug_send(&command);
+}
+
+static void debug_print_status(void)
+{
     player_state_t st = player_get_state();
-    const char *cover = cover_cache_path();
+    const cover_image_t *cover = cover_cache_image();
     ESP_LOGI(TAG, "DBG screen=%d home=%d pl=%d/%d tr=%d/%d local=%d/%d set=%d",
              (int)s_app.screen, s_app.home_sel, s_app.pl_sel, s_app.n_playlists,
              s_app.tr_sel, s_app.n_tracks, s_app.local_sel, s_app.n_local,
@@ -1121,22 +1302,22 @@ void app_debug_print_status(void)
              wifi_manager_connected() ? 1 : 0,
              wifi_manager_portal_active() ? 1 : 0, wifi_manager_ip(),
              wifi_manager_ssid(), wifi_manager_rssi());
-    ESP_LOGI(TAG, "DBG sd=%d free=%llu heap=%u heap_min=%u psram=%u app_stack=%u",
+    ESP_LOGI(TAG, "DBG sd=%d heap=%u heap_min=%u psram=%u app_stack=%u",
              sd_card_is_mounted() ? 1 : 0,
-             (unsigned long long)sd_card_free_bytes(),
              (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
              (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL),
              (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
              (unsigned)uxTaskGetStackHighWaterMark(NULL));
     char lyric_now[192] = "";
     lyrics_current(player_get_position_ms(), lyric_now, sizeof(lyric_now), NULL, 0);
-    ESP_LOGI(TAG, "DBG cover=%s lyrics=%d tick=%u dirty=%d toast=%s logout=%d/%d otg=%d/%d vol=%d/%d",
-             cover ? cover : "(none)", lyrics_count(), (unsigned)s_app.tick,
+    ESP_LOGI(TAG, "DBG cover=%u bytes lyrics=%d tick=%u dirty=%d toast=%s logout=%d/%d otg=%d/%d vol=%d/%d",
+             cover ? (unsigned)cover->len : 0, lyrics_count(), (unsigned)s_app.tick,
              s_app.dirty ? 1 : 0, s_app.toast,
              s_app.logout_confirm ? 1 : 0, s_app.logout_hold_pct,
              s_app.otg_prompt ? 1 : 0, s_app.otg_active ? 1 : 0,
              s_app.volume, s_app.vol_overlay ? 1 : 0);
     ESP_LOGI(TAG, "DBG lyric=%s", lyric_now);
+    if (s_app.screen == SCR_WEB) ESP_LOGI(TAG, "DBG login_qr=%d", s_app.web_qr_status);
 }
 
 void app_run(void)
@@ -1148,9 +1329,9 @@ void app_run(void)
     s_app.q_index = 0;
     s_app.quality = config_get_quality();
     s_app.volume = config_get_volume();
+    s_app.brightness = config_get_brightness();
     s_app.portal = wifi_manager_portal_active();
-    snprintf(s_app.portal_ssid, sizeof(s_app.portal_ssid), "%s", wifi_manager_ap_ssid());
-    snprintf(s_app.portal_pass, sizeof(s_app.portal_pass), "%s", wifi_manager_ap_pass());
+    s_cookie_generation = config_cookie_generation();
 
     s_player_events = xQueueCreate(8, sizeof(player_event_t));
     s_debug_q = xQueueCreate(8, sizeof(app_debug_cmd_t));
@@ -1160,17 +1341,10 @@ void app_run(void)
     player_set_volume(s_app.volume);
     net_task_start();
     s_net_results = net_result_queue();
-    if (!s_app.portal && wifi_manager_connected()) {
-        ESP_LOGI(TAG, "heap before web: internal=%u psram=%u",
-                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
-                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
-        web_server_start();
-    }
-
-    if (!s_app.portal && wifi_manager_connected()) {
-        post_account();
-    } else if (s_app.portal) {
-        toast("未连接网络，在线功能不可用");
+    if (s_app.portal) {
+        enter_portal_screen(SCR_HOME);
+    } else if (wifi_manager_connected()) {
+        if (config_has_cookie()) post_account();
     } else {
         toast("网络未连接");
     }
@@ -1178,13 +1352,25 @@ void app_run(void)
     uint32_t last_tick = 0;
     int64_t last_render = 0;
     bool last_online = wifi_manager_connected();
+    player_state_t last_player_state = player_get_state();
+    bool downloading = false;
+    int64_t last_second = -1;
+    int64_t logout_confirmed_at = 0;
     input_event_t iev;
     net_result_t nres;
     player_event_t pev;
 
     for (;;) {
+        uint32_t generation = config_cookie_generation();
+        if (generation != s_cookie_generation) {
+            s_cookie_generation = generation;
+            reset_cloud_state();
+            if (wifi_manager_connected() && config_has_cookie()) post_account();
+        }
         if (xQueueReceive(input_get_queue(), &iev, pdMS_TO_TICKS(20)) == pdPASS) {
-            handle_input_event(&iev);
+            do {
+                handle_input_event(&iev);
+            } while (xQueueReceive(input_get_queue(), &iev, 0) == pdPASS);
         }
         while (s_net_results && xQueueReceive(s_net_results, &nres, 0) == pdPASS) {
             handle_net_result(&nres);
@@ -1203,30 +1389,36 @@ void app_run(void)
         }
 
         int64_t now = now_ms();
-        if (s_app.meta_pending && now >= s_app.meta_due_ms) {
+        if ((s_app.meta_pending || s_app.meta_cover_pending) && now >= s_app.meta_due_ms) {
             player_state_t mst = player_get_state();
-            if (mst == PLAYER_PLAYING || mst == PLAYER_PAUSED) {
-                bool ok = true;
-                if (s_app.n_queue > 0 && s_app.q_index >= 0 &&
-                    s_app.q_index < s_app.n_queue) {
-                    net_req_t cr;
-                    memset(&cr, 0, sizeof(cr));
-                    cr.type = NET_COVER;
-                    snprintf(cr.cover, sizeof(cr.cover), "%.*s",
-                             (int)sizeof(cr.cover) - 1,
-                             s_app.queue[s_app.q_index].cover_url);
-                    if (cr.cover[0]) ok = net_request(&cr);
-                    net_req_t lr = {.type = NET_LYRICS,
-                                    .id = s_app.queue[s_app.q_index].id};
-                    if (ok) ok = net_request(&lr);
-                }
-                if (ok) s_app.meta_pending = false;
-                else s_app.meta_due_ms = now + 500;
-            } else if (mst == PLAYER_ERROR || mst == PLAYER_IDLE) {
+            if (mst == PLAYER_ERROR || mst == PLAYER_IDLE || s_app.otg_active ||
+                s_play_request != player_get_request_id()) {
                 s_app.meta_pending = false;
-            } else {
-                s_app.meta_due_ms = now + 400;
+                s_app.meta_cover_pending = false;
+            } else if ((mst == PLAYER_PLAYING || mst == PLAYER_PAUSED) && s_app.n_queue > 0 &&
+                       s_app.q_index >= 0 && s_app.q_index < s_app.n_queue) {
+                const ne_track_t *track = &s_app.queue[s_app.q_index];
+                if (s_app.meta_pending && s_app.local_mode) {
+                    net_req_t meta = {
+                        .type = NET_LOCAL_METADATA, .seq = s_metadata_seq,
+                        .player_request = s_play_request, .card_generation = sd_card_mount_generation(),
+                        .local_path = strdup(s_app.local_files[s_app.local_index].path),
+                    };
+                    if (meta.local_path && net_request(&meta)) s_app.meta_pending = false;
+                    else heap_caps_free(meta.local_path);
+                } else if (s_app.meta_pending) {
+                    net_req_t lr = {.type = NET_LYRICS, .id = track->id, .seq = s_metadata_seq};
+                    if (net_request(&lr)) s_app.meta_pending = false;
+                }
+                if (s_app.meta_cover_pending && !s_app.local_mode) {
+                    net_req_t cr = {
+                        .type = NET_COVER, .seq = s_metadata_seq, .player_request = s_play_request,
+                    };
+                    snprintf(cr.cover, sizeof(cr.cover), "%s", track->cover_url);
+                    if (!cr.cover[0] || net_request(&cr)) s_app.meta_cover_pending = false;
+                }
             }
+            s_app.meta_due_ms = now + 500;
         }
         uint32_t tick = (uint32_t)(now / 100);
         if (tick != last_tick) {
@@ -1237,7 +1429,28 @@ void app_run(void)
         if (online != last_online) {
             last_online = online;
             s_app.dirty = true;
+            if (online && !s_app.account_ok && config_has_cookie()) post_account();
         }
+        if (s_app.web_until_ms && (now >= s_app.web_until_ms || !online)) {
+            close_web_screen(online ? "管理时间已结束" : "网络已断开");
+        }
+        poll_web_qr(now);
+        if (now / 1000 != last_second) {
+            last_second = now / 1000;
+            if (s_app.screen == SCR_WEB) s_app.dirty = true;
+        }
+        player_state_t state = player_get_state();
+        if (state != last_player_state) {
+            last_player_state = state;
+            s_app.dirty = true;
+        }
+        bool busy = download_busy();
+        if (downloading && !busy) {
+            char status[80];
+            download_status(status, sizeof(status));
+            toast("%s", status);
+        }
+        downloading = busy;
         static int64_t last_minute = -1;
         if (now / 60000 != last_minute) {
             last_minute = now / 60000;
@@ -1251,16 +1464,19 @@ void app_run(void)
             s_app.vol_overlay = false;
             s_app.dirty = true;
         }
-        if (s_app.logout_confirm) {
-            int pct = 0;
-            if (s_app.logout_hold_start > 0) {
-                int64_t held = now - s_app.logout_hold_start;
-                pct = held >= 1500 ? 100 : (int)(held * 100 / 1500);
-            }
+        if (s_app.logout_confirm && s_app.logout_hold_start) {
+            int64_t held = now - s_app.logout_hold_start;
+            int pct = held >= LOGOUT_HOLD_MS ? 100 : (int)(held * 100 / LOGOUT_HOLD_MS);
             if (pct != s_app.logout_hold_pct) {
                 s_app.logout_hold_pct = pct;
                 s_app.dirty = true;
             }
+            if (pct == 100) {
+                if (!logout_confirmed_at) logout_confirmed_at = now;
+                else if (now - logout_confirmed_at >= 100) do_logout();
+            }
+        } else {
+            logout_confirmed_at = 0;
         }
         if (s_app.color_test && now >= s_app.color_next_ms) {
             s_app.color_idx = (s_app.color_idx + 1) % COLOR_TEST_COUNT;
@@ -1271,10 +1487,9 @@ void app_run(void)
                      (unsigned)s_color_hex[s_app.color_idx]);
         }
 
-        bool animate = (s_app.screen == SCR_NOW) || s_app.loading ||
-                       s_app.toast[0] || s_app.vol_overlay ||
-                       s_app.logout_confirm;
-        if ((s_app.dirty || animate) && now - last_render >= 100) {
+        bool animate = s_app.screen == SCR_NOW || busy;
+        int render_interval = s_app.logout_hold_start ? 40 : 100;
+        if ((s_app.dirty || animate) && now - last_render >= render_interval) {
             ui_draw(&s_app);
             last_render = now;
             s_app.dirty = false;
@@ -1301,11 +1516,9 @@ bool app_get_account_info(char *nickname, size_t nickname_len, int64_t *uid, int
     bool ok;
     portENTER_CRITICAL(&s_account_lock);
     ok = s_app.account_ok;
-    if (nickname && nickname_len) {
-        snprintf(nickname, nickname_len, "%s", s_app.account.nickname);
-    }
-    if (uid) *uid = s_app.account.user_id;
-    if (vip_type) *vip_type = s_app.account.vip_type;
+    if (nickname && nickname_len) snprintf(nickname, nickname_len, "%s", ok ? s_app.account.nickname : "");
+    if (uid) *uid = ok ? s_app.account.user_id : 0;
+    if (vip_type) *vip_type = ok ? s_app.account.vip_type : 0;
     portEXIT_CRITICAL(&s_account_lock);
     return ok;
 }

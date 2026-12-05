@@ -2,6 +2,7 @@
 #include "board.h"
 #include "config_store.h"
 #include "netease.h"
+#include "sd_card.h"
 #include "esp_audio_simple_dec.h"
 #include "esp_audio_simple_dec_default.h"
 #include "esp_audio_dec_default.h"
@@ -15,26 +16,35 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/queue.h"
+#include "freertos/semphr.h"
 #include <string.h>
 #include <strings.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <inttypes.h>
+#include <stdatomic.h>
 
 static const char *TAG = "player";
+static atomic_uint s_request_id;
+
+#define STREAM_BLOCK_BYTES 8192
+
+/* A newer play, stop or abort invalidates all work for the old request. */
+static bool interrupted(void *arg)
+{
+    return *(const uint32_t *)arg != atomic_load(&s_request_id);
+}
 
 /* ------------------------------------------------------------------ */
-/* byte ring                                                           */
+/* Single-producer/single-consumer byte ring. Each task owns one index;     */
+/* publishing it after copying keeps PSRAM copies out of critical sections. */
 /* ------------------------------------------------------------------ */
 typedef struct {
     uint8_t *buf;
     size_t cap;
     size_t head;
     size_t tail;
-    size_t used;
 } byte_ring_t;
-
-static portMUX_TYPE s_ring_lock = portMUX_INITIALIZER_UNLOCKED;
 
 static bool ring_init(byte_ring_t *r, size_t cap)
 {
@@ -50,65 +60,57 @@ static void ring_destroy(byte_ring_t *r)
 {
     if (r->buf) heap_caps_free(r->buf);
     r->buf = NULL;
-    r->used = 0;
-}
-
-static size_t ring_space(byte_ring_t *r)
-{
-    portENTER_CRITICAL(&s_ring_lock);
-    size_t n = r->cap - r->used;
-    portEXIT_CRITICAL(&s_ring_lock);
-    return n;
-}
-
-static size_t ring_write(byte_ring_t *r, const uint8_t *src, size_t len)
-{
-    portENTER_CRITICAL(&s_ring_lock);
-    size_t n = r->cap - r->used;
-    if (n > len) n = len;
-    size_t first = r->cap - r->head;
-    if (first > n) first = n;
-    memcpy(r->buf + r->head, src, first);
-    if (n > first) memcpy(r->buf, src + first, n - first);
-    r->head = (r->head + n) % r->cap;
-    r->used += n;
-    portEXIT_CRITICAL(&s_ring_lock);
-    return n;
-}
-
-static size_t ring_read(byte_ring_t *r, uint8_t *dst, size_t len)
-{
-    portENTER_CRITICAL(&s_ring_lock);
-    size_t n = r->used;
-    if (n > len) n = len;
-    size_t first = r->cap - r->tail;
-    if (first > n) first = n;
-    memcpy(dst, r->buf + r->tail, first);
-    if (n > first) memcpy(dst + first, r->buf, n - first);
-    r->tail = (r->tail + n) % r->cap;
-    r->used -= n;
-    portEXIT_CRITICAL(&s_ring_lock);
-    return n;
+    r->cap = 0;
 }
 
 static size_t ring_used(byte_ring_t *r)
 {
-    portENTER_CRITICAL(&s_ring_lock);
-    size_t n = r->used;
-    portEXIT_CRITICAL(&s_ring_lock);
+    size_t head = __atomic_load_n(&r->head, __ATOMIC_ACQUIRE);
+    size_t tail = __atomic_load_n(&r->tail, __ATOMIC_ACQUIRE);
+    return head - tail;
+}
+
+static size_t ring_space(byte_ring_t *r)
+{
+    return r->cap - ring_used(r);
+}
+
+static size_t ring_write(byte_ring_t *r, const uint8_t *src, size_t len)
+{
+    size_t head = __atomic_load_n(&r->head, __ATOMIC_RELAXED);
+    size_t tail = __atomic_load_n(&r->tail, __ATOMIC_ACQUIRE);
+    size_t n = r->cap - (head - tail);
+    if (n > len) n = len;
+    if (!n) return 0;
+    size_t pos = head % r->cap;
+    size_t first = r->cap - pos;
+    if (first > n) first = n;
+    memcpy(r->buf + pos, src, first);
+    if (n > first) memcpy(r->buf, src + first, n - first);
+    __atomic_store_n(&r->head, head + n, __ATOMIC_RELEASE);
     return n;
 }
 
 static size_t ring_peek(byte_ring_t *r, uint8_t *dst, size_t len)
 {
-    portENTER_CRITICAL(&s_ring_lock);
-    size_t n = r->used;
+    size_t tail = __atomic_load_n(&r->tail, __ATOMIC_RELAXED);
+    size_t head = __atomic_load_n(&r->head, __ATOMIC_ACQUIRE);
+    size_t n = head - tail;
     if (n > len) n = len;
-    size_t first = r->cap - r->tail;
+    if (!n) return 0;
+    size_t pos = tail % r->cap;
+    size_t first = r->cap - pos;
     if (first > n) first = n;
-    memcpy(dst, r->buf + r->tail, first);
+    memcpy(dst, r->buf + pos, first);
     if (n > first) memcpy(dst + first, r->buf, n - first);
-    portEXIT_CRITICAL(&s_ring_lock);
+    return n;
+}
+
+static size_t ring_read(byte_ring_t *r, uint8_t *dst, size_t len)
+{
+    size_t n = ring_peek(r, dst, len);
+    size_t tail = __atomic_load_n(&r->tail, __ATOMIC_RELAXED);
+    __atomic_store_n(&r->tail, tail + n, __ATOMIC_RELEASE);
     return n;
 }
 
@@ -116,9 +118,9 @@ static size_t ring_peek(byte_ring_t *r, uint8_t *dst, size_t len)
 /* stream session                                                     */
 /* ------------------------------------------------------------------ */
 typedef struct {
-    volatile bool abort;
-    volatile bool done;
-    volatile bool eof;
+    atomic_bool abort;
+    atomic_bool done;
+    uint32_t request;
     int http_status;
     int64_t content_length;
     char error[96];
@@ -128,20 +130,35 @@ typedef struct {
     byte_ring_t ring;
 } stream_session_t;
 
+static bool stream_stopped(stream_session_t *s)
+{
+    return atomic_load(&s->abort) || interrupted(&s->request) ||
+           (s->local && !sd_card_is_mounted());
+}
+
+static void finish_stream(stream_session_t *s, uint8_t *tmp)
+{
+    heap_caps_free(tmp);
+    ESP_LOGI(TAG, "stream task finished%s%s", s->error[0] ? ": " : "", s->error);
+    atomic_store(&s->done, true);
+    vTaskDelete(NULL);
+}
+
 /* The FLAC parser inside esp_audio_simple_dec has a 512 KB sync-search
  * limit.  Local FLACs with large embedded artwork otherwise fail with
  * "Search overlimited 512000" before the first audio frame.  Feed the
  * decoder a minimal fLaC + STREAMINFO header (last-metadata flag set) and
  * start reading at the first audio frame; the UI still reads the original
  * file separately for cover/lyrics. */
-static bool flac_decoder_header(FILE *fp, uint8_t *out, size_t *out_len,
-                                long *audio_off)
+static bool flac_decoder_header(FILE *fp, stream_session_t *s, uint8_t *out, size_t *out_len,
+                                 long *audio_off)
 {
     uint8_t magic[4], bh[4], si[34];
     bool have_si = false;
     if (fread(magic, 1, 4, fp) != 4 || memcmp(magic, "fLaC", 4) != 0)
         return false;
     for (;;) {
+        if (stream_stopped(s)) return false;
         if (fread(bh, 1, 4, fp) != 4) return false;
         bool last = (bh[0] & 0x80) != 0;
         int type = bh[0] & 0x7F;
@@ -170,24 +187,30 @@ static bool flac_decoder_header(FILE *fp, uint8_t *out, size_t *out_len,
 static void stream_task(void *arg)
 {
     stream_session_t *s = (stream_session_t *)arg;
-    uint8_t *tmp = heap_caps_malloc(8192, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (!tmp) tmp = malloc(8192);
+    uint8_t *tmp = s->local ? heap_caps_aligned_alloc(64, STREAM_BLOCK_BYTES, MALLOC_CAP_DMA) : NULL;
+    if (!tmp) tmp = heap_caps_malloc(STREAM_BLOCK_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (!tmp) {
         snprintf(s->error, sizeof(s->error), "内存不足");
-        s->eof = s->done = true;
-        vTaskDelete(NULL);
+        finish_stream(s, NULL);
         return;
     }
 
     if (s->local) {
+        if (!sd_card_acquire()) {
+            snprintf(s->error, sizeof(s->error), "SD 卡未挂载");
+            finish_stream(s, tmp);
+            return;
+        }
         FILE *fp = fopen(s->path, "rb");
         if (!fp) {
             snprintf(s->error, sizeof(s->error), "无法打开本地文件");
-            heap_caps_free(tmp);
-            s->eof = s->done = true;
-            vTaskDelete(NULL);
+            sd_card_release();
+            finish_stream(s, tmp);
             return;
         }
+        /* Leave sector-sized reads intact through stdio so the SD driver
+         * can perform a multi-sector DMA transfer directly into tmp. */
+        setvbuf(fp, NULL, _IONBF, 0);
         fseek(fp, 0, SEEK_END);
         long sz = ftell(fp);
         fseek(fp, 0, SEEK_SET);
@@ -199,10 +222,10 @@ static void stream_task(void *arg)
             uint8_t fh[42];
             size_t fhlen = 0;
             long audio_off = 0;
-            if (flac_decoder_header(fp, fh, &fhlen, &audio_off)) {
+            if (flac_decoder_header(fp, s, fh, &fhlen, &audio_off)) {
                 fseek(fp, audio_off, SEEK_SET);
                 size_t off = 0;
-                while (off < fhlen && !s->abort) {
+                while (off < fhlen && !stream_stopped(s)) {
                     size_t w = ring_write(&s->ring, fh + off, fhlen - off);
                     if (!w) vTaskDelay(pdMS_TO_TICKS(10));
                     else off += w;
@@ -213,17 +236,27 @@ static void stream_task(void *arg)
                 fseek(fp, 0, SEEK_SET);
             }
         }
-        while (!s->abort) {
+        long offset = ftell(fp);
+        size_t partial = offset >= 0 ? (512 - (size_t)offset % 512) % 512 : 0;
+        uint64_t bytes_read = 0;
+        int64_t read_us = 0, longest_read_us = 0;
+        while (!stream_stopped(s)) {
+            size_t want = partial ? partial : STREAM_BLOCK_BYTES;
             size_t space = ring_space(&s->ring);
-            if (space < 2048) {
-                vTaskDelay(pdMS_TO_TICKS(20));
+            if (space < want) {
+                vTaskDelay(pdMS_TO_TICKS(5));
                 continue;
             }
-            size_t want = space > 8192 ? 8192 : space;
+            int64_t started = esp_timer_get_time();
             size_t n = fread(tmp, 1, want, fp);
+            int64_t elapsed = esp_timer_get_time() - started;
+            bytes_read += n;
+            read_us += elapsed;
+            if (elapsed > longest_read_us) longest_read_us = elapsed;
             if (n > 0) {
+                partial = 0;
                 size_t off = 0;
-                while (off < n && !s->abort) {
+                while (off < n && !stream_stopped(s)) {
                     size_t w = ring_write(&s->ring, tmp + off, n - off);
                     if (!w) vTaskDelay(pdMS_TO_TICKS(10));
                     else off += w;
@@ -235,10 +268,15 @@ static void stream_task(void *arg)
             break;
         }
         fclose(fp);
+        sd_card_release();
+        if (read_us > 0) {
+            ESP_LOGI(TAG, "SD read throughput %" PRIu64 " kB/s, longest block %" PRId64 " ms",
+                     bytes_read * 1000 / (uint64_t)read_us, longest_read_us / 1000);
+        }
     } else {
         esp_http_client_config_t cfg = {
             .url = s->url,
-            .timeout_ms = 6000,
+            .timeout_ms = 2500,
             .buffer_size = 8192,
             .buffer_size_tx = 1024,
             .crt_bundle_attach = esp_crt_bundle_attach,
@@ -249,9 +287,7 @@ static void stream_task(void *arg)
         esp_http_client_handle_t client = esp_http_client_init(&cfg);
         if (!client) {
             snprintf(s->error, sizeof(s->error), "HTTP 初始化失败");
-            heap_caps_free(tmp);
-            s->eof = s->done = true;
-            vTaskDelete(NULL);
+            finish_stream(s, tmp);
             return;
         }
         esp_http_client_set_header(client, "User-Agent",
@@ -259,7 +295,7 @@ static void stream_task(void *arg)
         esp_http_client_set_header(client, "Referer", "https://music.163.com/");
 
         bool opened = false;
-        for (int redirects = 0; redirects < 5 && !s->abort; redirects++) {
+        for (int redirects = 0; redirects < 5 && !stream_stopped(s); redirects++) {
             esp_err_t err = esp_http_client_open(client, 0);
             if (err != ESP_OK) {
                 snprintf(s->error, sizeof(s->error), "连接失败: %s", esp_err_to_name(err));
@@ -288,19 +324,20 @@ static void stream_task(void *arg)
         if (opened) {
             ESP_LOGI(TAG, "stream HTTP %d, length %lld", s->http_status,
                      (long long)s->content_length);
-            int zero_reads = 0;
-            while (!s->abort) {
+            int64_t receive_deadline = esp_timer_get_time() + 8000000;
+            while (!stream_stopped(s)) {
                 size_t space = ring_space(&s->ring);
                 if (space < 2048) {
+                    receive_deadline = esp_timer_get_time() + 8000000;
                     vTaskDelay(pdMS_TO_TICKS(20));
                     continue;
                 }
-                size_t want = space > 8192 ? 8192 : space;
+                size_t want = space > STREAM_BLOCK_BYTES ? STREAM_BLOCK_BYTES : space;
                 int n = esp_http_client_read(client, (char *)tmp, (int)want);
                 if (n > 0) {
-                    zero_reads = 0;
+                    receive_deadline = esp_timer_get_time() + 8000000;
                     size_t off = 0;
-                    while (off < (size_t)n && !s->abort) {
+                    while (off < (size_t)n && !stream_stopped(s)) {
                         size_t w = ring_write(&s->ring, tmp + off, (size_t)n - off);
                         if (!w) {
                             vTaskDelay(pdMS_TO_TICKS(10));
@@ -310,9 +347,9 @@ static void stream_task(void *arg)
                     }
                     continue;
                 }
-                if (n == 0) {
+                if (n == 0 || n == -ESP_ERR_HTTP_EAGAIN) {
                     if (esp_http_client_is_complete_data_received(client)) break;
-                    if (++zero_reads > 100) {
+                    if (esp_timer_get_time() >= receive_deadline) {
                         snprintf(s->error, sizeof(s->error), "网络接收超时");
                         break;
                     }
@@ -327,11 +364,7 @@ static void stream_task(void *arg)
         esp_http_client_cleanup(client);
     }
 
-    heap_caps_free(tmp);
-    s->eof = true;
-    s->done = true;
-    ESP_LOGI(TAG, "stream task finished%s%s", s->error[0] ? ": " : "", s->error);
-    vTaskDelete(NULL);
+    finish_stream(s, tmp);
 }
 
 /* ------------------------------------------------------------------ */
@@ -339,18 +372,16 @@ static void stream_task(void *arg)
 /* ------------------------------------------------------------------ */
 typedef enum {
     CMD_PLAY = 1,
-    CMD_PLAY_FILE,
     CMD_STOP,
-    CMD_PAUSE,
-    CMD_VOLUME,
+    CMD_ABORT,
 } cmd_type_t;
 
 typedef struct {
     cmd_type_t type;
+    uint32_t request;
     int64_t song_id;
     uint32_t duration_ms;
     int quality;
-    int volume;
     bool local;
     uint32_t sample_rate;
     uint16_t bits;
@@ -360,32 +391,45 @@ typedef struct {
 
 static QueueHandle_t s_cmdq;
 static QueueHandle_t s_events;
+static SemaphoreHandle_t s_control_lock;
+static player_cmd_t s_last_play;
 static i2s_chan_handle_t s_tx;
-static volatile player_state_t s_state = PLAYER_IDLE;
+static atomic_int s_state = PLAYER_IDLE;
 static volatile uint32_t s_position_ms;
 static volatile uint32_t s_duration_ms;
 static volatile uint32_t s_sample_rate;
 static volatile uint32_t s_i2s_rate;
 static volatile int s_bits_per_sample;
-static volatile int s_volume = AUDIO_DEFAULT_VOLUME;
-static volatile int s_volume_target = AUDIO_DEFAULT_VOLUME;
-static volatile int s_gain = AUDIO_DEFAULT_VOLUME * 1024 / 100;
-static volatile bool s_paused;
+static atomic_int s_volume = AUDIO_DEFAULT_VOLUME;
+static int s_gain = AUDIO_DEFAULT_VOLUME * 1024 / 100;
+static atomic_bool s_paused;
 static char s_error[96];
 static portMUX_TYPE s_id_lock = portMUX_INITIALIZER_UNLOCKED;
 static int64_t s_song_id;
 
-static void post_event(player_event_t ev)
+static void post_event(player_event_type_t type, uint32_t request)
 {
+    player_event_t ev = {.type = type, .request = request};
     if (s_events) xQueueSend(s_events, &ev, 0);
 }
 
-static void set_error_state(const char *msg)
+static void publish_state(uint32_t request, player_state_t state)
 {
-    snprintf(s_error, sizeof(s_error), "%s", msg ? msg : "播放失败");
-    s_state = PLAYER_ERROR;
-    gpio_set_level(PIN_DAC_XSMT, 0);
-    post_event(PLAYER_EVT_ERROR);
+    xSemaphoreTake(s_control_lock, portMAX_DELAY);
+    if (!interrupted(&request) && atomic_load(&s_state) != PLAYER_ERROR) atomic_store(&s_state, state);
+    xSemaphoreGive(s_control_lock);
+}
+
+static void set_error_state(uint32_t request, const char *msg)
+{
+    xSemaphoreTake(s_control_lock, portMAX_DELAY);
+    if (!interrupted(&request)) {
+        snprintf(s_error, sizeof(s_error), "%s", msg ? msg : "播放失败");
+        atomic_store(&s_state, PLAYER_ERROR);
+        gpio_set_level(PIN_DAC_XSMT, 0);
+        post_event(PLAYER_EVT_ERROR, request);
+    }
+    xSemaphoreGive(s_control_lock);
 }
 
 static void set_current_id(int64_t id)
@@ -455,13 +499,13 @@ static bool i2s_set_rate(uint32_t rate)
 static inline int32_t pcm_sample(const uint8_t *q, int bps)
 {
     if (bps == 2) {
-        return (int32_t)((int16_t)((uint16_t)q[0] | ((uint16_t)q[1] << 8))) << 16;
+        return (int32_t)((int16_t)((uint16_t)q[0] | ((uint16_t)q[1] << 8))) * 65536;
     }
     if (bps == 3) {
         int32_t t = (int32_t)((uint32_t)q[0] | ((uint32_t)q[1] << 8) |
                               ((uint32_t)q[2] << 16));
         if (t & 0x800000) t |= (int32_t)0xFF000000;
-        return t << 8;
+        return t * 256;
     }
     return (int32_t)((uint32_t)q[0] | ((uint32_t)q[1] << 8) |
                      ((uint32_t)q[2] << 16) | ((uint32_t)q[3] << 24));
@@ -470,7 +514,7 @@ static inline int32_t pcm_sample(const uint8_t *q, int bps)
 static size_t convert_pcm(const uint8_t *src, size_t bytes, int channels, int bits,
                           int32_t *dst, size_t dst_samples, int gain_start, int gain_end)
 {
-    int bps = bits / 8;
+    int bps = (bits + 7) / 8;
     if (bps != 2 && bps != 3 && bps != 4) bps = 2;
     if (channels < 1) channels = 1;
     size_t frames = bytes / ((size_t)bps * (size_t)channels);
@@ -492,95 +536,22 @@ static size_t convert_pcm(const uint8_t *src, size_t bytes, int channels, int bi
     return frames;
 }
 
-/* Give hi-res streams a deeper decode buffer so a slow SD read or Wi-Fi
- * retry cannot starve the I2S writer.  Normal 44.1/48 kHz keeps the small
- * buffers to leave PSRAM for TLS/UI. */
-static size_t pcm_target_for_rate(uint32_t rate)
-{
-    if (rate >= 176400) return 512 * 1024;
-    if (rate >= 96000) return 256 * 1024;
-    return 128 * 1024;
-}
-
 /* Decode and I2S output run in separate tasks.  Decoding a 192 kHz/24-bit
  * FLAC frame takes tens of milliseconds; if it shares a task with the
  * blocking I2S write, the two times add up and playback slows down.  The
  * PCM ring lets the decoder produce the next buffer while the writer drains
  * the previous one, so decode and playback overlap. */
-/* Single-producer/single-consumer PCM ring.  The normal byte ring copies
- * under a portMUX critical section, which is fine for 8 KB network chunks
- * but would disable interrupts for milliseconds with 256-512 KB PCM
- * buffers.  Free-running head/tail counters avoid locking entirely. */
 typedef struct {
-    uint8_t *buf;
-    size_t cap;
-    volatile size_t head;
-    volatile size_t tail;
-} pcm_ring_t;
-
-typedef struct {
-    pcm_ring_t ring;
-    volatile bool stop;
-    volatile bool done;
+    byte_ring_t ring;
+    uint32_t request;
+    bool stop;
+    bool done;
+    bool draining;
     uint64_t played_frames;
+    uint32_t underruns;
     int64_t speed_t0_us;
     uint64_t speed_frames0;
 } pcm_writer_t;
-
-static bool pcm_ring_init(pcm_ring_t *r, size_t cap)
-{
-    memset(r, 0, sizeof(*r));
-    r->buf = heap_caps_malloc(cap, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (!r->buf) return false;
-    r->cap = cap;
-    return true;
-}
-
-static size_t pcm_ring_write(pcm_ring_t *r, const uint8_t *src, size_t len)
-{
-    size_t head = __atomic_load_n(&r->head, __ATOMIC_RELAXED);
-    size_t tail = __atomic_load_n(&r->tail, __ATOMIC_RELAXED);
-    size_t space = r->cap - (head - tail);
-    size_t n = len < space ? len : space;
-    if (!n) return 0;
-    size_t pos = head % r->cap;
-    size_t first = r->cap - pos;
-    if (first > n) first = n;
-    memcpy(r->buf + pos, src, first);
-    if (n > first) memcpy(r->buf, src + first, n - first);
-    __atomic_store_n(&r->head, head + n, __ATOMIC_RELEASE);
-    return n;
-}
-
-static size_t pcm_ring_read(pcm_ring_t *r, uint8_t *dst, size_t len)
-{
-    size_t tail = __atomic_load_n(&r->tail, __ATOMIC_RELAXED);
-    size_t head = __atomic_load_n(&r->head, __ATOMIC_ACQUIRE);
-    size_t used = head - tail;
-    size_t n = len < used ? len : used;
-    if (!n) return 0;
-    size_t pos = tail % r->cap;
-    size_t first = r->cap - pos;
-    if (first > n) first = n;
-    memcpy(dst, r->buf + pos, first);
-    if (n > first) memcpy(dst + first, r->buf, n - first);
-    __atomic_store_n(&r->tail, tail + n, __ATOMIC_RELEASE);
-    return n;
-}
-
-static size_t pcm_ring_used(pcm_ring_t *r)
-{
-    size_t head = __atomic_load_n(&r->head, __ATOMIC_ACQUIRE);
-    size_t tail = __atomic_load_n(&r->tail, __ATOMIC_ACQUIRE);
-    return head - tail;
-}
-
-static void pcm_ring_destroy(pcm_ring_t *r)
-{
-    if (r->buf) heap_caps_free(r->buf);
-    r->buf = NULL;
-    r->cap = 0;
-}
 
 static void pcm_writer_task(void *arg)
 {
@@ -588,28 +559,48 @@ static void pcm_writer_task(void *arg)
     uint8_t *buf = heap_caps_malloc(4096, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
     if (!buf) buf = malloc(4096);
     if (!buf) {
-        w->done = true;
+        __atomic_store_n(&w->done, true, __ATOMIC_RELEASE);
         vTaskDelete(NULL);
         return;
     }
     bool first = false;
-    while (!w->stop) {
-        if (s_paused) {
+    while (!__atomic_load_n(&w->stop, __ATOMIC_ACQUIRE) && !interrupted(&w->request)) {
+        if (atomic_load(&s_paused)) {
             w->speed_t0_us = esp_timer_get_time();
             w->speed_frames0 = w->played_frames;
             vTaskDelay(pdMS_TO_TICKS(10));
             continue;
         }
-        size_t n = pcm_ring_read(&w->ring, buf, 4096);
-        if (n == 0) {
+        uint32_t sr = s_sample_rate ? s_sample_rate : 44100;
+        /* Give 192 kHz decoding a head start; shorter buffers are enough
+         * for lower sample rates. Release short tracks on decoder EOF. */
+        unsigned prime_ms = sr >= 176400 ? 300 : 100;
+        if (!first && !__atomic_load_n(&w->draining, __ATOMIC_ACQUIRE) &&
+            ring_used(&w->ring) < sr * 8 * prime_ms / 1000) {
             vTaskDelay(pdMS_TO_TICKS(2));
             continue;
         }
+        size_t n = ring_read(&w->ring, buf, 4096);
+        if (n == 0) {
+            if (first && !__atomic_load_n(&w->draining, __ATOMIC_ACQUIRE)) {
+                first = false;
+                w->underruns++;
+                publish_state(w->request, PLAYER_BUFFERING);
+            }
+            vTaskDelay(pdMS_TO_TICKS(2));
+            continue;
+        }
+        if (!first) {
+            xSemaphoreTake(s_control_lock, portMAX_DELAY);
+            if (!interrupted(&w->request) && atomic_load(&s_state) != PLAYER_ERROR)
+                gpio_set_level(PIN_DAC_XSMT, 1);
+            xSemaphoreGive(s_control_lock);
+        }
         size_t off = 0;
-        while (off < n && !w->stop) {
+        while (off < n && !__atomic_load_n(&w->stop, __ATOMIC_ACQUIRE) && !interrupted(&w->request)) {
             size_t written = 0;
             esp_err_t err = i2s_channel_write(s_tx, buf + off, n - off,
-                                              &written, 2000);
+                                              &written, 100);
             if (err != ESP_OK && written == 0) {
                 ESP_LOGW(TAG, "i2s write: %s", esp_err_to_name(err));
                 break;
@@ -619,13 +610,16 @@ static void pcm_writer_task(void *arg)
         if (off > 0) {
             uint32_t frames = (uint32_t)(off / (2 * sizeof(int32_t)));
             w->played_frames += frames;
-            uint32_t sr = s_sample_rate ? s_sample_rate : 44100;
-            s_position_ms = (uint32_t)(w->played_frames * 1000 / sr);
+            xSemaphoreTake(s_control_lock, portMAX_DELAY);
+            if (!interrupted(&w->request) && atomic_load(&s_state) != PLAYER_ERROR) {
+                s_position_ms = (uint32_t)(w->played_frames * 1000 / sr);
+                if (!first) atomic_store(&s_state, PLAYER_PLAYING);
+            }
+            xSemaphoreGive(s_control_lock);
             if (!first) {
                 first = true;
                 w->speed_t0_us = esp_timer_get_time();
                 w->speed_frames0 = w->played_frames;
-                s_state = s_paused ? PLAYER_PAUSED : PLAYER_PLAYING;
             }
             int64_t now_us = esp_timer_get_time();
             if (now_us - w->speed_t0_us >= 5000000) {
@@ -646,160 +640,125 @@ static void pcm_writer_task(void *arg)
         }
     }
     heap_caps_free(buf);
-    w->done = true;
+    __atomic_store_n(&w->done, true, __ATOMIC_RELEASE);
     vTaskDelete(NULL);
-}
-
-static int poll_commands(bool *stop)
-{
-    player_cmd_t cmd;
-    while (xQueueReceive(s_cmdq, &cmd, 0) == pdPASS) {
-        switch (cmd.type) {
-            case CMD_VOLUME:
-                s_volume = cmd.volume;
-                s_volume_target = cmd.volume;
-                break;
-            case CMD_PAUSE:
-                s_paused = !s_paused;
-                if (s_state == PLAYER_PLAYING || s_state == PLAYER_BUFFERING ||
-                    s_state == PLAYER_PAUSED)
-                    s_state = s_paused ? PLAYER_PAUSED : PLAYER_PLAYING;
-                break;
-            case CMD_STOP:
-                *stop = true;
-                return -1;
-            case CMD_PLAY:
-            case CMD_PLAY_FILE:
-                /* Caller should abort the current stream; the outer loop
-                 * receives the play command again via this queue. */
-                xQueueSend(s_cmdq, &cmd, 0);
-                *stop = true;
-                return -1;
-        }
-    }
-    return 0;
 }
 
 static void free_session(stream_session_t *s, bool wait)
 {
-    if (!s) return;
-    s->abort = true;
-    if (wait) {
-        for (int i = 0; i < 800 && !s->done; i++) vTaskDelay(pdMS_TO_TICKS(10));
-        if (!s->done) {
-            ESP_LOGE(TAG, "stream task did not stop; leaking session");
-            return;
-        }
-    }
+    atomic_store(&s->abort, true);
+    while (wait && !atomic_load(&s->done)) vTaskDelay(pdMS_TO_TICKS(10));
     ring_destroy(&s->ring);
     heap_caps_free(s);
 }
 
-static void handle_play(const player_cmd_t *cmd)
+static size_t prebuffer_for_bitrate(uint64_t bits_per_sec, size_t min, unsigned seconds)
 {
-    s_state = PLAYER_LOADING;
-    s_error[0] = 0;
-    s_paused = false;
-    s_position_ms = 0;
-    s_duration_ms = cmd->duration_ms;
-    s_sample_rate = 0;
-    s_bits_per_sample = 0;
-    if (cmd->local && cmd->sample_rate) {
-        s_sample_rate = cmd->sample_rate;
-        s_bits_per_sample = cmd->bits ? cmd->bits : 16;
-    }
-    set_current_id(cmd->song_id);
+    uint64_t bytes = bits_per_sec * seconds / 8;
+    if (bytes < min) return min;
+    if (bytes > 768 * 1024) return 768 * 1024;
+    return bytes;
+}
 
+static stream_session_t *start_stream(const player_cmd_t *cmd, const char *url)
+{
     stream_session_t *s = heap_caps_calloc(1, sizeof(*s), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (!s) {
-        set_error_state("内存不足");
-        return;
+        set_error_state(cmd->request, "内存不足");
+        return NULL;
     }
-
-    char src_type[8] = "";
-    size_t prebuffer = AUDIO_PREBUFFER_BYTES;
+    s->request = cmd->request;
+    atomic_init(&s->done, false);
+    atomic_init(&s->abort, false);
+    s->local = cmd->local;
     if (cmd->local) {
         snprintf(s->path, sizeof(s->path), "%s", cmd->path);
-        s->local = true;
-        if (cmd->sample_rate && cmd->bits && cmd->channels) {
-            uint64_t bytes_per_sec = (uint64_t)cmd->sample_rate * cmd->channels *
-                                     ((cmd->bits + 7) / 8);
-            uint64_t pb = bytes_per_sec / 2;   /* half a second of PCM */
-            if (pb < 256 * 1024) pb = 256 * 1024;
-            if (pb > 768 * 1024) pb = 768 * 1024;
-            prebuffer = (size_t)pb;
-        }
-        const char *dot = strrchr(cmd->path, '.');
-        if (dot) {
-            snprintf(src_type, sizeof(src_type), "%s", dot + 1);
-            for (char *q = src_type; *q; q++) {
-                if (*q >= 'A' && *q <= 'Z') *q = (char)(*q - 'A' + 'a');
-            }
-        }
-        ESP_LOGI(TAG, "playing local %s (%s)", s->path, src_type);
     } else {
-        /* Real-time decoding of 192 kHz FLAC is too heavy for the UI/audio
-         * task mix.  Keep jymaster as the stored preference, but cap online
-         * streaming at Hi-Res; local 192 kHz playback is still supported. */
-        const char *level = config_quality_level(cmd->quality > 3 ? 3 : cmd->quality);
-        ne_song_url_t su;
-        esp_err_t uerr = ESP_FAIL;
-        for (int attempt = 0; attempt < 2; attempt++) {
-            uerr = ne_get_song_url(cmd->song_id, level, &su);
-            if (uerr == ESP_OK) break;
-            vTaskDelay(pdMS_TO_TICKS(700));
-        }
-        if (uerr != ESP_OK) {
-            heap_caps_free(s);
-            set_error_state(ne_last_error());
-            return;
-        }
-        snprintf(s->url, sizeof(s->url), "%s", su.url);
-        snprintf(src_type, sizeof(src_type), "%s", su.type);
-        if (su.bitrate > 0) {
-            uint64_t pb = (uint64_t)su.bitrate / 8 / 2;
-            if (pb < 256 * 1024) pb = 256 * 1024;
-            if (pb > 768 * 1024) pb = 768 * 1024;
-            prebuffer = (size_t)pb;
-        }
-        ESP_LOGI(TAG, "playing %lld (%s, %s, %d kbps, prebuffer=%u)",
-                 (long long)cmd->song_id, su.level, su.type, su.bitrate / 1000,
-                 (unsigned)prebuffer);
+        snprintf(s->url, sizeof(s->url), "%s", url);
     }
 
     if (!ring_init(&s->ring, AUDIO_RING_SIZE)) {
         heap_caps_free(s);
-        set_error_state("缓冲内存不足");
-        return;
+        set_error_state(cmd->request, "缓冲内存不足");
+        return NULL;
     }
 
-    if (xTaskCreatePinnedToCore(stream_task, "http_stream", 6144, s, 6, NULL, 0) != pdPASS) {
+    if (xTaskCreatePinnedToCore(stream_task, "audio_stream", 6144, s, 7, NULL, 0) != pdPASS) {
         free_session(s, false);
-        set_error_state("网络任务创建失败");
-        return;
+        set_error_state(cmd->request, "音频读取任务创建失败");
+        return NULL;
     }
+    return s;
+}
 
-    /* pre-buffer */
-    int64_t waited = 0;
-    bool stop = false;
-    while (!s->eof && ring_used(&s->ring) < prebuffer && !stop) {
-        if (poll_commands(&stop) < 0) break;
-        vTaskDelay(pdMS_TO_TICKS(20));
-        waited += 20;
-        if (waited > 20000) {
-            snprintf(s->error, sizeof(s->error), "缓冲超时");
-            break;
+static stream_session_t *prepare_stream(player_cmd_t *cmd, char *src_type, size_t type_size)
+{
+    char error[96] = "当前歌曲暂无可用音质";
+    int quality = cmd->local ? QUALITY_STANDARD : cmd->quality;
+    for (; quality >= QUALITY_STANDARD && !interrupted(&cmd->request); quality--) {
+        size_t prebuffer = AUDIO_PREBUFFER_BYTES;
+        ne_song_url_t su;
+        if (cmd->local) {
+            const char *ext = strrchr(cmd->path, '.');
+            snprintf(src_type, type_size, "%s", ext ? ext + 1 : "");
+            uint64_t bitrate = (uint64_t)cmd->sample_rate * cmd->channels * cmd->bits;
+            prebuffer = prebuffer_for_bitrate(bitrate / 2, AUDIO_PREBUFFER_BYTES, 1);
+        } else {
+            publish_state(cmd->request, PLAYER_LOADING);
+            esp_err_t err = ne_request_song_url(cmd->song_id, quality, &su, interrupted, &cmd->request);
+            if (err != ESP_OK) {
+                if (err != ESP_ERR_NOT_FOUND) snprintf(error, sizeof(error), "获取播放地址失败");
+                continue;
+            }
+            snprintf(src_type, type_size, "%s", su.type);
+            if (su.bitrate > 0) prebuffer = prebuffer_for_bitrate(su.bitrate, 64 * 1024, 2);
+            /* The service can return a lower quality itself. If this CDN
+             * stream fails, avoid requesting the very same quality again. */
+            for (int q = QUALITY_STANDARD; q < quality; q++) {
+                if (strcmp(su.level, config_quality_level(q)) == 0) {
+                    quality = q;
+                    break;
+                }
+            }
         }
-        if (s->error[0]) break;
-    }
-    if (stop) {
+        if (interrupted(&cmd->request)) return NULL;
+        stream_session_t *s = start_stream(cmd, cmd->local ? NULL : su.url);
+        if (!s) return NULL;
+        publish_state(cmd->request, PLAYER_BUFFERING);
+
+        /* Give higher qualities a bounded startup buffer window. If the
+         * connection cannot fill it, try the next permitted quality. */
+        int64_t timeout = quality > QUALITY_STANDARD ? 5500000 : 20000000;
+        int64_t deadline = esp_timer_get_time() + timeout;
+        while (!stream_stopped(s) && !atomic_load(&s->done) &&
+               ring_used(&s->ring) < prebuffer && esp_timer_get_time() < deadline) {
+            vTaskDelay(pdMS_TO_TICKS(10));
+        }
+        bool done = atomic_load(&s->done);
+        size_t buffered = ring_used(&s->ring);
+        if (!stream_stopped(s) && ((done && !s->error[0] && buffered) ||
+                                   (!done && buffered >= prebuffer))) return s;
+        if (done) {
+            snprintf(error, sizeof(error), "%s", s->error[0] ? s->error : "无音频数据");
+        } else {
+            snprintf(error, sizeof(error), "音频缓冲超时");
+        }
         free_session(s, true);
-        s_state = PLAYER_IDLE;
-        return;
+        if (!cmd->local && !interrupted(&cmd->request))
+            ESP_LOGW(TAG, "%s: %s", config_quality_level(quality), error);
     }
-    if (s->error[0] || ring_used(&s->ring) == 0) {
+    set_error_state(cmd->request, error);
+    return NULL;
+}
+
+static void handle_play(player_cmd_t *cmd)
+{
+    if (interrupted(&cmd->request)) return;
+    char src_type[8] = "";
+    stream_session_t *s = prepare_stream(cmd, src_type, sizeof(src_type));
+    if (!s) return;
+    if (interrupted(&cmd->request)) {
         free_session(s, true);
-        set_error_state(s->error[0] ? s->error : "无音频数据");
         return;
     }
 
@@ -817,7 +776,7 @@ static void handle_play(const player_cmd_t *cmd)
     esp_audio_simple_dec_handle_t dec = NULL;
     if (esp_audio_simple_dec_open(&dcfg, &dec) != ESP_AUDIO_ERR_OK) {
         free_session(s, true);
-        set_error_state("解码器打开失败");
+        set_error_state(cmd->request, "解码器打开失败");
         return;
     }
 
@@ -833,63 +792,75 @@ static void handle_play(const player_cmd_t *cmd)
         free(inbuf); free(pcm); free(pcm32);
         esp_audio_simple_dec_close(dec);
         free_session(s, true);
-        set_error_state("音频内存不足");
+        set_error_state(cmd->request, "音频内存不足");
         return;
     }
 
     size_t in_len = 0, in_used = 0;
     uint32_t sample_rate = 0;
     int channels = 2, bits = 16;
-    bool stop_req = false;
     int eos_tries = 0;
     int errors = 0;
 
     pcm_writer_t *pw = heap_caps_calloc(1, sizeof(*pw),
                                         MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (!pw || !pcm_ring_init(&pw->ring, 512 * 1024)) {
+    bool high_rate = cmd->local ? cmd->sample_rate >= 176400 : cmd->quality == QUALITY_JYMASTER;
+    size_t ring_size = high_rate ? 1024 * 1024 : 512 * 1024;
+    if (!pw || !ring_init(&pw->ring, ring_size)) {
         if (pw) heap_caps_free(pw);
         esp_audio_simple_dec_close(dec);
         free(inbuf); free(pcm); free(pcm32);
         free_session(s, true);
-        set_error_state("PCM 输出缓冲不足");
+        set_error_state(cmd->request, "PCM 输出缓冲不足");
         return;
     }
-    /* The writer must preempt the decoder whenever DMA space is available,
-     * otherwise the decoder can starve I2S and the track plays in slow
-     * motion.  It spends most of its life blocked in i2s_channel_write. */
+    pw->request = cmd->request;
+    /* The decoder runs on core 1. Keep short, high-priority DMA writes on
+     * core 0 so they can overlap decoding without preempting it. */
     if (xTaskCreatePinnedToCore(pcm_writer_task, "pcm_writer", 4096, pw,
-                                13, NULL, 1) != pdPASS) {
-        pcm_ring_destroy(&pw->ring);
+                                13, NULL, 0) != pdPASS) {
+        ring_destroy(&pw->ring);
         heap_caps_free(pw);
         esp_audio_simple_dec_close(dec);
         free(inbuf); free(pcm); free(pcm32);
         free_session(s, true);
-        set_error_state("PCM 输出任务创建失败");
+        set_error_state(cmd->request, "PCM 输出任务创建失败");
         return;
     }
 
-    gpio_set_level(PIN_DAC_XSMT, 1);
-    s_state = PLAYER_BUFFERING;
-
-    for (;;) {
-        if (poll_commands(&stop_req) < 0) break;
-        if (s_paused) {
+    bool decode_failed = false;
+    int64_t yielded_at = esp_timer_get_time();
+    int64_t input_wait_us = 0;
+    while (!interrupted(&cmd->request)) {
+        int64_t now = esp_timer_get_time();
+        if (now - yielded_at >= 100000) {
+            vTaskDelay(1);
+            yielded_at = now;
+        }
+        if (__atomic_load_n(&pw->done, __ATOMIC_ACQUIRE)) {
+            set_error_state(cmd->request, "PCM 输出任务未能启动");
+            decode_failed = true;
+            break;
+        }
+        if (atomic_load(&s_paused)) {
             vTaskDelay(pdMS_TO_TICKS(20));
             continue;
         }
 
+        bool eof = atomic_load(&s->done);
         if (in_used >= in_len) {
             in_len = ring_read(&s->ring, inbuf, IN_CAP);
             in_used = 0;
-            if (in_len == 0 && !s->eof) {
-                if (s->error[0]) {
-                    snprintf(s_error, sizeof(s_error), "%s", s->error);
-                    s_state = PLAYER_ERROR;
-                    post_event(PLAYER_EVT_ERROR);
-                    break;
-                }
+            if (in_len == 0 && !eof) {
+                int64_t waiting = esp_timer_get_time();
                 vTaskDelay(pdMS_TO_TICKS(10));
+                input_wait_us += esp_timer_get_time() - waiting;
                 continue;
+            }
+            if (in_len == 0 && s->error[0]) {
+                set_error_state(cmd->request, s->error);
+                decode_failed = true;
+                break;
             }
             /* At EOF keep calling the decoder with eos=true.  FLAC (and
              * some MP3s) need a few zero-length flushes to emit their last
@@ -900,121 +871,135 @@ static void handle_play(const player_cmd_t *cmd)
         esp_audio_simple_dec_raw_t raw = {
             .buffer = inbuf + in_used,
             .len = (uint32_t)(in_len - in_used),
-            .eos = (s->eof && in_used >= in_len),
+            .eos = (eof && in_used >= in_len),
         };
         esp_audio_simple_dec_out_t out = {
             .buffer = pcm,
             .len = (uint32_t)pcm_cap,
         };
         esp_audio_err_t err = esp_audio_simple_dec_process(dec, &raw, &out);
-        in_used += raw.consumed;
-
+        if (interrupted(&cmd->request)) break;
         if (err == ESP_AUDIO_ERR_BUFF_NOT_ENOUGH && out.needed_size > 0) {
             size_t newcap = out.needed_size;
+            if (newcap <= pcm_cap || newcap > 1024 * 1024 || raw.consumed > raw.len) {
+                set_error_state(cmd->request, "无效的 PCM 缓冲请求");
+                decode_failed = true;
+                break;
+            }
             uint8_t *np = heap_caps_realloc(pcm, newcap,
                                              MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-            int32_t *np32 = heap_caps_realloc(pcm32, (newcap / 2) * sizeof(int32_t),
-                                              MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-            if (!np || !np32) {
-                set_error_state("PCM 缓冲不足");
+            if (!np) {
+                set_error_state(cmd->request, "PCM 缓冲不足");
+                decode_failed = true;
                 break;
             }
             pcm = np;
+            int32_t *np32 = heap_caps_realloc(pcm32, (newcap / 2) * sizeof(int32_t),
+                                               MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+            if (!np32) {
+                set_error_state(cmd->request, "PCM 缓冲不足");
+                decode_failed = true;
+                break;
+            }
             pcm32 = np32;
             pcm_cap = newcap;
             pcm32_cap = newcap / 2;
+            in_used += raw.consumed;
             continue;
         }
+        if (raw.consumed > raw.len || out.decoded_size > pcm_cap) {
+            set_error_state(cmd->request, "无效的音频解码结果");
+            decode_failed = true;
+            break;
+        }
+        in_used += raw.consumed;
         if (out.decoded_size > 0) {
             esp_audio_simple_dec_info_t info;
             if (esp_audio_simple_dec_get_info(dec, &info) == ESP_AUDIO_ERR_OK) {
                 if (info.sample_rate && info.sample_rate != sample_rate) {
                     sample_rate = info.sample_rate;
                     if (!i2s_set_rate(sample_rate)) {
-                        set_error_state("I2S 采样率设置失败");
+                        set_error_state(cmd->request, "I2S 采样率设置失败");
+                        decode_failed = true;
                         break;
                     }
                 }
                 int new_bits = info.bits_per_sample ? info.bits_per_sample : 16;
                 if (s_sample_rate != sample_rate || s_bits_per_sample != new_bits) {
                     bits = new_bits;
-                    s_sample_rate = sample_rate;
-                    s_bits_per_sample = bits;
+                    xSemaphoreTake(s_control_lock, portMAX_DELAY);
+                    if (!interrupted(&cmd->request)) {
+                        s_sample_rate = sample_rate;
+                        s_bits_per_sample = bits;
+                    }
+                    xSemaphoreGive(s_control_lock);
                     ESP_LOGI(TAG, "source %" PRIu32 " Hz / %u bit / %u ch -> 32-bit I2S",
                              sample_rate, bits, info.channel);
                 }
                 channels = info.channel ? info.channel : 2;
                 bits = new_bits;
             }
-            size_t target = pcm_target_for_rate(sample_rate);
-            if (target > pcm_cap) {
-                uint8_t *np = heap_caps_malloc(target, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-                int32_t *np32 = heap_caps_malloc((target / 2) * sizeof(int32_t),
-                                                 MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-                if (np && np32) {
-                    memcpy(np, pcm, out.decoded_size);
-                    heap_caps_free(pcm);
-                    heap_caps_free(pcm32);
-                    pcm = np;
-                    pcm32 = np32;
-                    pcm_cap = target;
-                    pcm32_cap = target / 2;
-                    ESP_LOGI(TAG, "hi-res PCM buffers: %u KB (rate=%" PRIu32 ")",
-                             (unsigned)(target / 1024), sample_rate);
-                } else {
-                    free(np);
-                    free(np32);
-                    ESP_LOGW(TAG, "hi-res PCM buffer resize failed; keeping %u KB",
-                             (unsigned)(pcm_cap / 1024));
-                }
-            }
+            int gain = atomic_load(&s_volume) * 1024 / 100;
             size_t samples = convert_pcm(pcm, out.decoded_size, channels, bits,
-                                         pcm32, pcm32_cap, s_gain, s_volume_target * 1024 / 100);
-            s_gain = s_volume_target * 1024 / 100;
+                                          pcm32, pcm32_cap, s_gain, gain);
+            s_gain = gain;
             if (samples > 0) {
                 size_t bytes = samples * 2 * sizeof(int32_t);
                 size_t off = 0;
-                while (off < bytes) {
-                    if (poll_commands(&stop_req) < 0) break;
-                    size_t w = pcm_ring_write(&pw->ring, (uint8_t *)pcm32 + off,
-                                          bytes - off);
+                while (off < bytes && !interrupted(&cmd->request)) {
+                    if (atomic_load(&s_paused)) {
+                        vTaskDelay(pdMS_TO_TICKS(10));
+                        continue;
+                    }
+                    size_t w = ring_write(&pw->ring, (uint8_t *)pcm32 + off, bytes - off);
                     if (w) {
                         off += w;
                     } else {
                         vTaskDelay(pdMS_TO_TICKS(2));
                     }
                 }
-                if (stop_req) break;
             }
             eos_tries = 0;
             errors = 0;
         } else if (err != ESP_AUDIO_ERR_OK && err != ESP_AUDIO_ERR_DATA_LACK) {
             if (++errors > 200) {
-                set_error_state("音频解码失败");
+                set_error_state(cmd->request, "音频解码失败");
+                decode_failed = true;
                 break;
             }
         }
 
         if (raw.consumed == 0 && out.decoded_size == 0) {
-            if (in_used >= in_len) {
-                if (s->eof) {
-                    if (++eos_tries > 20) break;
+            size_t remaining = in_len - in_used;
+            if (remaining) {
+                memmove(inbuf, inbuf + in_used, remaining);
+                in_used = 0;
+                in_len = remaining + ring_read(&s->ring, inbuf + remaining, IN_CAP - remaining);
+                if (in_len == remaining && (eof || remaining == IN_CAP)) {
+                    set_error_state(cmd->request, "音频帧不完整或无法解码");
+                    decode_failed = true;
+                    break;
                 }
-                vTaskDelay(pdMS_TO_TICKS(5));
+            } else if (eof && ++eos_tries > 20) {
+                break;
             }
+            vTaskDelay(pdMS_TO_TICKS(5));
         }
     }
 
-    bool was_error = (s_state == PLAYER_ERROR);
-    if (!was_error && !stop_req) {
+    if (!decode_failed && !interrupted(&cmd->request)) {
         /* Let the writer drain the last buffered PCM before muting. */
-        for (int i = 0; i < 200 && pcm_ring_used(&pw->ring) > 0; i++)
-            vTaskDelay(pdMS_TO_TICKS(10));
-        vTaskDelay(pdMS_TO_TICKS(80));
+        __atomic_store_n(&pw->draining, true, __ATOMIC_RELEASE);
+        while (!interrupted(&cmd->request) && !__atomic_load_n(&pw->done, __ATOMIC_ACQUIRE) &&
+               (atomic_load(&s_paused) || ring_used(&pw->ring) > 0)) vTaskDelay(pdMS_TO_TICKS(10));
+        if (!interrupted(&cmd->request)) vTaskDelay(pdMS_TO_TICKS(80));
     }
-    pw->stop = true;
-    for (int i = 0; i < 200 && !pw->done; i++) vTaskDelay(pdMS_TO_TICKS(10));
-    pcm_ring_destroy(&pw->ring);
+    __atomic_store_n(&pw->stop, true, __ATOMIC_RELEASE);
+    /* i2s_channel_write has a timeout; the writer must release its ring first. */
+    while (!__atomic_load_n(&pw->done, __ATOMIC_ACQUIRE)) vTaskDelay(pdMS_TO_TICKS(10));
+    ESP_LOGI(TAG, "PCM underruns=%" PRIu32 ", waiting for compressed audio=%" PRId64 " ms",
+             pw->underruns, input_wait_us / 1000);
+    ring_destroy(&pw->ring);
     heap_caps_free(pw);
 
     gpio_set_level(PIN_DAC_XSMT, 0);
@@ -1023,12 +1008,9 @@ static void handle_play(const player_cmd_t *cmd)
     heap_caps_free(pcm);
     heap_caps_free(pcm32);
     free_session(s, true);
-    if (!was_error && !stop_req) {
-        s_state = PLAYER_IDLE;
-        post_event(PLAYER_EVT_FINISHED);
-    } else if (!was_error && stop_req) {
-        s_state = PLAYER_IDLE;
-        post_event(PLAYER_EVT_STOPPED);
+    if (!decode_failed && !interrupted(&cmd->request)) {
+        publish_state(cmd->request, PLAYER_IDLE);
+        post_event(PLAYER_EVT_FINISHED, cmd->request);
     }
 }
 
@@ -1038,14 +1020,7 @@ static void player_task(void *arg)
     player_cmd_t cmd;
     for (;;) {
         if (xQueueReceive(s_cmdq, &cmd, portMAX_DELAY) != pdPASS) continue;
-        if (cmd.type == CMD_PLAY || cmd.type == CMD_PLAY_FILE) {
-            handle_play(&cmd);
-        } else if (cmd.type == CMD_VOLUME) {
-            s_volume = cmd.volume;
-            s_volume_target = cmd.volume;
-        } else if (cmd.type == CMD_PAUSE) {
-            /* nothing playing */
-        }
+        if (cmd.type == CMD_PLAY) handle_play(&cmd);
     }
 }
 
@@ -1099,37 +1074,66 @@ void player_init(QueueHandle_t event_queue)
         ESP_LOGE(TAG, "simple decoder registration failed: %d", aerr);
     }
 
-    s_volume = config_get_volume();
-    s_volume_target = s_volume;
-    s_gain = s_volume * 1024 / 100;
-    s_cmdq = xQueueCreate(8, sizeof(player_cmd_t));
-    xTaskCreatePinnedToCore(player_task, "audio_player", 14336, NULL, 12, NULL, 1);
+    int volume = config_get_volume();
+    atomic_store(&s_volume, volume);
+    s_gain = volume * 1024 / 100;
+    s_cmdq = xQueueCreate(1, sizeof(player_cmd_t));
+    s_control_lock = xSemaphoreCreateMutex();
+    ESP_ERROR_CHECK(s_cmdq && s_control_lock ? ESP_OK : ESP_ERR_NO_MEM);
+    ESP_ERROR_CHECK(xTaskCreatePinnedToCore(player_task, "audio_player", 14336, NULL, 12, NULL, 1)
+                    == pdPASS ? ESP_OK : ESP_ERR_NO_MEM);
     ESP_LOGI(TAG, "I2S ready (MCLK=%d BCLK=%d LRCK=%d DIN=%d, XSMT=%d)",
              PIN_I2S_MCLK, PIN_I2S_BCLK, PIN_I2S_LRCK, PIN_I2S_DOUT, PIN_DAC_XSMT);
 }
 
-void player_play(int64_t song_id, uint32_t duration_ms, int quality)
+/* Call with the control lock held. Only the latest request is actionable. */
+static uint32_t submit(player_cmd_t *cmd)
 {
-    player_cmd_t stop = {.type = CMD_STOP};
+    cmd->request = atomic_fetch_add(&s_request_id, 1) + 1;
+    gpio_set_level(PIN_DAC_XSMT, 0);
+    atomic_store(&s_paused, false);
+    if (cmd->type == CMD_PLAY) {
+        s_last_play = *cmd;
+        s_error[0] = 0;
+        s_position_ms = 0;
+        s_duration_ms = cmd->duration_ms;
+        s_sample_rate = cmd->sample_rate;
+        s_bits_per_sample = cmd->bits;
+        set_current_id(cmd->song_id);
+        atomic_store(&s_state, PLAYER_LOADING);
+    } else {
+        atomic_store(&s_state, cmd->type == CMD_ABORT ? PLAYER_PAUSED : PLAYER_IDLE);
+    }
+    xQueueOverwrite(s_cmdq, cmd);
+    return cmd->request;
+}
+
+static uint32_t submit_play(player_cmd_t *cmd)
+{
+    if (!s_control_lock) return 0;
+    xSemaphoreTake(s_control_lock, portMAX_DELAY);
+    uint32_t request = submit(cmd);
+    xSemaphoreGive(s_control_lock);
+    return request;
+}
+
+uint32_t player_play(int64_t song_id, uint32_t duration_ms, int quality)
+{
     player_cmd_t play = {
         .type = CMD_PLAY,
         .song_id = song_id,
         .duration_ms = duration_ms,
-        .quality = quality,
+        .quality = quality >= 0 && quality < QUALITY_COUNT ? quality : QUALITY_LOSSLESS,
     };
-    xQueueSend(s_cmdq, &stop, 0);
-    if (xQueueSend(s_cmdq, &play, 0) != pdPASS) {
-        ESP_LOGW(TAG, "command queue full");
-    }
+    return submit_play(&play);
 }
 
-void player_play_file(const char *path, uint32_t duration_ms,
-                      uint32_t sample_rate, int bits, int channels)
+uint32_t player_play_file(const char *path, uint32_t duration_ms,
+                          uint32_t sample_rate, int bits, int channels)
 {
-    if (!path || !path[0]) return;
-    player_cmd_t stop = {.type = CMD_STOP};
+    if (!path || !path[0]) return 0;
     player_cmd_t play = {
-        .type = CMD_PLAY_FILE,
+        .type = CMD_PLAY,
         .duration_ms = duration_ms,
         .local = true,
         .sample_rate = sample_rate,
@@ -1137,34 +1141,65 @@ void player_play_file(const char *path, uint32_t duration_ms,
         .channels = (uint8_t)(channels > 0 ? channels : 2),
     };
     snprintf(play.path, sizeof(play.path), "%s", path);
-    xQueueSend(s_cmdq, &stop, 0);
-    if (xQueueSend(s_cmdq, &play, 0) != pdPASS) {
-        ESP_LOGW(TAG, "command queue full");
-    }
+    return submit_play(&play);
 }
 
 void player_stop(void)
 {
     player_cmd_t cmd = {.type = CMD_STOP};
-    xQueueSend(s_cmdq, &cmd, 0);
+    if (!s_control_lock) return;
+    xSemaphoreTake(s_control_lock, portMAX_DELAY);
+    submit(&cmd);
+    xSemaphoreGive(s_control_lock);
 }
 
-void player_toggle_pause(void)
+static bool is_active(player_state_t state)
 {
-    player_cmd_t cmd = {.type = CMD_PAUSE};
-    xQueueSend(s_cmdq, &cmd, 0);
+    return state == PLAYER_LOADING || state == PLAYER_BUFFERING || state == PLAYER_PLAYING;
+}
+
+bool player_abort(void)
+{
+    if (!s_control_lock) return false;
+    xSemaphoreTake(s_control_lock, portMAX_DELAY);
+    bool active = is_active(atomic_load(&s_state));
+    if (active) {
+        player_cmd_t cmd = {.type = CMD_ABORT};
+        submit(&cmd);
+    }
+    xSemaphoreGive(s_control_lock);
+    return active;
+}
+
+uint32_t player_toggle_pause(void)
+{
+    if (!s_control_lock) return 0;
+    xSemaphoreTake(s_control_lock, portMAX_DELAY);
+    player_state_t state = atomic_load(&s_state);
+    uint32_t request = atomic_load(&s_request_id);
+    if (state == PLAYER_PAUSED) {
+        request = submit(&s_last_play);
+    } else if (is_active(state)) {
+        atomic_store(&s_paused, !atomic_load(&s_paused));
+    }
+    xSemaphoreGive(s_control_lock);
+    return request;
 }
 
 void player_set_volume(int volume)
 {
     if (volume < 0) volume = 0;
     if (volume > 100) volume = 100;
-    player_cmd_t cmd = {.type = CMD_VOLUME, .volume = volume};
-    xQueueSend(s_cmdq, &cmd, 0);
+    atomic_store(&s_volume, volume);
 }
 
-int player_get_volume(void) { return s_volume; }
-player_state_t player_get_state(void) { return s_state; }
+int player_get_volume(void) { return atomic_load(&s_volume); }
+player_state_t player_get_state(void)
+{
+    player_state_t state = atomic_load(&s_state);
+    return is_active(state) && atomic_load(&s_paused) ? PLAYER_PAUSED : state;
+}
+uint32_t player_get_request_id(void) { return atomic_load(&s_request_id); }
 uint32_t player_get_position_ms(void) { return s_position_ms; }
 uint32_t player_get_duration_ms(void) { return s_duration_ms; }
 uint32_t player_get_sample_rate(void) { return s_sample_rate; }

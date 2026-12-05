@@ -18,18 +18,24 @@ typedef enum {
 typedef enum {
     PLAYER_EVT_FINISHED = 0,
     PLAYER_EVT_ERROR,
-    PLAYER_EVT_STOPPED,
+} player_event_type_t;
+
+typedef struct {
+    player_event_type_t type;
+    uint32_t request;
 } player_event_t;
 
 void player_init(QueueHandle_t event_queue);
-void player_play(int64_t song_id, uint32_t duration_ms, int quality);
-void player_play_file(const char *path, uint32_t duration_ms,
-                      uint32_t sample_rate, int bits, int channels);
+uint32_t player_play(int64_t song_id, uint32_t duration_ms, int quality);
+uint32_t player_play_file(const char *path, uint32_t duration_ms,
+                          uint32_t sample_rate, int bits, int channels);
 void player_stop(void);
-void player_toggle_pause(void);
+bool player_abort(void);
+uint32_t player_toggle_pause(void);
 void player_set_volume(int volume);
 int player_get_volume(void);
 player_state_t player_get_state(void);
+uint32_t player_get_request_id(void);
 uint32_t player_get_position_ms(void);
 uint32_t player_get_duration_ms(void);
 uint32_t player_get_sample_rate(void);

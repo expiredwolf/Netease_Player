@@ -1,11 +1,7 @@
 #include "netease_login.h"
-#include "netease.h"
 #include "netease_crypto.h"
 #include "http_util.h"
-#include "config_store.h"
-#include "net_task.h"
 #include "cJSON.h"
-#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_random.h"
 #include <string.h>
@@ -82,7 +78,8 @@ esp_err_t ne_login_qr_start(char *unikey, size_t unikey_len)
     }
     cJSON *code = cJSON_GetObjectItem(root, "code");
     cJSON *key = cJSON_GetObjectItem(root, "unikey");
-    if (!code || code->valueint != 200 || !key || !cJSON_IsString(key)) {
+    if (!cJSON_IsNumber(code) || code->valueint != 200 || !cJSON_IsString(key) ||
+        !key->valuestring[0] || strlen(key->valuestring) >= unikey_len) {
         char msg[64];
         snprintf(msg, sizeof(msg), "二维码接口返回 %d", code ? code->valueint : -1);
         set_error(msg);
@@ -96,58 +93,40 @@ esp_err_t ne_login_qr_start(char *unikey, size_t unikey_len)
 }
 
 typedef struct {
-    char raw[2048];
+    char *raw;
+    size_t cap;
     size_t len;
+    bool has_login;
+    bool has_csrf;
 } cookie_ctx_t;
-
-static bool already_have(const cookie_ctx_t *ctx, const char *name)
-{
-    char pat[32];
-    snprintf(pat, sizeof(pat), "%s=", name);
-    return strstr(ctx->raw, pat) != NULL;
-}
 
 static void header_cb(const char *key, const char *value, void *user)
 {
     if (strcasecmp(key, "Set-Cookie") != 0) return;
     cookie_ctx_t *ctx = (cookie_ctx_t *)user;
-    if (!ctx || !value) return;
-    size_t n = strcspn(value, ";");
-    if (n == 0 || n > 1024) return;
-    char item[1056];
-    memcpy(item, value, n);
-    item[n] = 0;
-    if (strncmp(item, "MUSIC_U=", 8) != 0 && strncmp(item, "__csrf=", 7) != 0) {
-        return;
-    }
-    const char *eq = strchr(item, '=');
-    if (!eq || eq[1] == 0) return;
-    char name[16];
-    size_t nl = (size_t)(eq - item);
-    if (nl >= sizeof(name)) return;
-    memcpy(name, item, nl);
-    name[nl] = 0;
-    if (already_have(ctx, name)) return;
-    size_t add = strlen(item) + (ctx->len ? 2 : 0);
-    if (ctx->len + add + 1 >= sizeof(ctx->raw)) return;
+    size_t n = strcspn(value, ";\r\n");
+    bool login = n > 8 && strncmp(value, "MUSIC_U=", 8) == 0;
+    bool csrf = n > 7 && strncmp(value, "__csrf=", 7) == 0;
+    if ((!login && !csrf) || (login && ctx->has_login) || (csrf && ctx->has_csrf)) return;
+    if (ctx->len + n + 2 + sizeof(QR_COOKIE) >= ctx->cap) return;
     if (ctx->len) {
         ctx->raw[ctx->len++] = ';';
         ctx->raw[ctx->len++] = ' ';
     }
-    memcpy(ctx->raw + ctx->len, item, strlen(item));
-    ctx->len += strlen(item);
+    memcpy(ctx->raw + ctx->len, value, n);
+    ctx->len += n;
     ctx->raw[ctx->len] = 0;
+    if (login) ctx->has_login = true;
+    if (csrf) ctx->has_csrf = true;
 }
 
-int ne_login_qr_poll(const char *unikey, char *nickname, size_t nickname_len,
-                     int64_t *uid)
+int ne_login_qr_poll(const char *unikey, char *cookie, size_t cookie_len)
 {
-    if (nickname && nickname_len) nickname[0] = 0;
-    if (uid) *uid = 0;
-    if (!unikey || !unikey[0]) {
+    if (!unikey || !unikey[0] || !cookie || !cookie_len) {
         set_error("缺少二维码 key");
-        return -1;
+        return NE_QR_FAILED;
     }
+    cookie[0] = 0;
     s_error[0] = 0;
 
     char header[128];
@@ -160,73 +139,51 @@ int ne_login_qr_poll(const char *unikey, char *nickname, size_t nickname_len,
     cJSON_Delete(payload);
     if (!json) {
         set_error("内存不足");
-        return -1;
+        return NE_QR_FAILED;
     }
     char params[1024];
     esp_err_t err = ne_eapi_encrypt(QR_LOGIN_URL, json, params, sizeof(params));
     cJSON_free(json);
     if (err != ESP_OK) {
         set_error("加密失败");
-        return -1;
+        return NE_QR_FAILED;
     }
     char body[1100];
     snprintf(body, sizeof(body), "params=%s", params);
 
-    cookie_ctx_t ctx;
-    memset(&ctx, 0, sizeof(ctx));
+    cookie_ctx_t ctx = {.raw = cookie, .cap = cookie_len};
     http_response_t r;
     err = http_request_ex(QR_LOGIN_URL, body, "application/x-www-form-urlencoded",
                           QR_COOKIE, &r, 8192, header_cb, &ctx);
     if (err != ESP_OK || r.status != 200) {
         set_error("登录状态查询失败");
         http_response_free(&r);
-        return -1;
+        return NE_QR_FAILED;
     }
     cJSON *root = cJSON_Parse(r.data);
     http_response_free(&r);
     if (!root) {
         set_error("登录响应解析失败");
-        return -1;
+        return NE_QR_FAILED;
     }
     cJSON *code = cJSON_GetObjectItem(root, "code");
-    int result = code ? code->valueint : -1;
+    int result = code ? code->valueint : NE_QR_FAILED;
     cJSON_Delete(root);
 
-    if (result == 801 || result == 802 || result == 800) {
+    if (result == NE_QR_WAITING || result == NE_QR_SCANNED || result == NE_QR_EXPIRED) {
         return result;
     }
-    if (result != 803) {
+    if (result != NE_QR_CONFIRMED) {
         char msg[64];
         snprintf(msg, sizeof(msg), "登录返回 %d", result);
         set_error(msg);
-        return -1;
+        return NE_QR_FAILED;
     }
 
-    if (!strstr(ctx.raw, "MUSIC_U=")) {
+    if (!ctx.has_login) {
         set_error("登录成功但未收到 MUSIC_U");
-        return -1;
+        return NE_QR_FAILED;
     }
-    char cookie[2400];
-    snprintf(cookie, sizeof(cookie), "%s; os=pc; appver=8.9.70; osver=; deviceId=pyncm!;",
-             ctx.raw);
-
-    ne_account_t acct;
-    if (ne_fetch_account_with_cookie(cookie, &acct) != ESP_OK) {
-        char msg[96];
-        snprintf(msg, sizeof(msg), "Cookie 验证失败: %s", ne_last_error());
-        set_error(msg);
-        return -1;
-    }
-    if (config_set_cookie(cookie) != ESP_OK) {
-        set_error("Cookie 保存失败");
-        return -1;
-    }
-    if (nickname && nickname_len) snprintf(nickname, nickname_len, "%s", acct.nickname);
-    if (uid) *uid = acct.user_id;
-    ESP_LOGI(TAG, "QR login success: %s uid=%lld", acct.nickname, (long long)acct.user_id);
-
-    /* Let the running app refresh the account/playlists immediately. */
-    net_req_t req = {.type = NET_ACCOUNT};
-    net_request(&req);
-    return 803;
+    snprintf(cookie + ctx.len, cookie_len - ctx.len, "; %s", QR_COOKIE);
+    return NE_QR_CONFIRMED;
 }

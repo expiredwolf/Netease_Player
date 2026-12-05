@@ -18,11 +18,29 @@ static const char *TAG = "local";
 
 typedef struct {
     char *lyrics;
-    size_t lyrics_len;
-    char cover_path[128];
-    bool want_cover;
-    bool want_lyrics;
+    uint8_t *cover;
+    size_t cover_len;
+    bool (*cancel)(void *);
+    void *cancel_user;
 } extras_t;
+
+static bool canceled(const extras_t *ex)
+{
+    return ex && ex->cancel && ex->cancel(ex->cancel_user);
+}
+
+static size_t read_metadata_bytes(FILE *f, uint8_t *buf, size_t len, const extras_t *ex)
+{
+    if (!ex) return fread(buf, 1, len, f);
+    size_t off = 0;
+    while (off < len && !canceled(ex)) {
+        size_t block = len - off < 8192 ? len - off : 8192;
+        size_t read = fread(buf + off, 1, block, f);
+        off += read;
+        if (read < block) break;
+    }
+    return off;
+}
 
 static uint32_t be32(const uint8_t *p)
 {
@@ -168,48 +186,22 @@ static size_t id3_skip_string(const uint8_t *buf, size_t len, size_t p, uint8_t 
     return p;
 }
 
-static bool write_cover_file(const uint8_t *data, size_t len, const char *mime,
-                             extras_t *ex)
+static void copy_cover(const uint8_t *data, size_t len, extras_t *ex)
 {
-    if (!ex || !data || len < 16 || len > MAX_COVER_ALLOC) return false;
-    const char *ext = NULL;
-    if (len >= 3 && data[0] == 0xFF && data[1] == 0xD8 && data[2] == 0xFF) {
-        ext = "jpg";
-    } else if (len >= 8 && data[0] == 0x89 && data[1] == 'P' &&
-               data[2] == 'N' && data[3] == 'G') {
-        ext = "png";
-    } else if (mime && strstr(mime, "png")) {
-        ext = "png";
-    } else if (mime && (strstr(mime, "jpeg") || strstr(mime, "jpg"))) {
-        ext = "jpg";
-    }
-    if (!ext) return false;
-
-    mkdir(SD_MOUNT_POINT "/cache", 0775);
-    remove(SD_MOUNT_POINT "/cache/cover_local.jpg");
-    remove(SD_MOUNT_POINT "/cache/cover_local.png");
-    snprintf(ex->cover_path, sizeof(ex->cover_path),
-             SD_MOUNT_POINT "/cache/cover_local.%s", ext);
-    FILE *f = fopen(ex->cover_path, "wb");
-    if (!f) return false;
-    size_t written = fwrite(data, 1, len, f);
-    fclose(f);
-    if (written != len) {
-        remove(ex->cover_path);
-        ex->cover_path[0] = 0;
-        return false;
-    }
-    ESP_LOGI(TAG, "embedded cover: %s (%u bytes)", ex->cover_path, (unsigned)len);
-    return true;
+    if (ex->cover || canceled(ex) || len < 16 || len > MAX_COVER_ALLOC ||
+        (memcmp(data, "\xff\xd8\xff", 3) != 0 &&
+         memcmp(data, "\x89PNG\r\n\x1a\n", 8) != 0)) return;
+    ex->cover = heap_caps_malloc(len, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!ex->cover) return;
+    memcpy(ex->cover, data, len);
+    ex->cover_len = len;
 }
 
-static bool id3_picture(const uint8_t *buf, size_t len,
-                        const char **mime, const uint8_t **data, size_t *data_len)
+static bool id3_picture(const uint8_t *buf, size_t len, const uint8_t **data, size_t *data_len)
 {
     if (len < 6) return false;
     uint8_t enc = buf[0];
     size_t p = 1;
-    const char *m = (const char *)buf + p;
     while (p < len && buf[p]) p++;
     if (p >= len) return false;
     p++;                                  /* MIME terminator */
@@ -217,7 +209,6 @@ static bool id3_picture(const uint8_t *buf, size_t len,
     p++;                                  /* picture type */
     p = id3_skip_string(buf, len, p, enc);
     if (p >= len) return false;
-    *mime = m;
     *data = buf + p;
     *data_len = len - p;
     return *data_len > 0;
@@ -312,13 +303,13 @@ static void parse_mp3(const char *path, local_file_t *out, extras_t *ex)
         if (size > 0 && size <= MAX_TAG_ALLOC) {
             uint8_t *buf = heap_caps_malloc(size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
             if (buf) {
-                size_t got = fread(buf, 1, size, f);
+                size_t got = read_metadata_bytes(f, buf, size, ex);
                 size_t p = 0;
                 if (ver >= 3 && (h[5] & 0x40) && got >= 4) {
                     uint32_t ext = (ver == 4) ? syncsafe32(buf) : be32(buf);
                     if (ext <= got) p = 4 + ext;
                 }
-                while (p < got) {
+                while (p < got && !canceled(ex)) {
                     char id[5] = {0};
                     uint32_t len = 0;
                     size_t hdr = 0;
@@ -354,26 +345,22 @@ static void parse_mp3(const char *path, local_file_t *out, extras_t *ex)
                             decode_id3_text(tmp, sizeof(tmp), body[0], body + 1, len - 1);
                             if (tmp[0]) snprintf(out->album, sizeof(out->album), "%s", tmp);
                         }
-                    } else if (ex && ex->want_cover && strcmp(id, "PIC") == 0) {
+                    } else if (ex && strcmp(id, "PIC") == 0) {
                         if (len > 6) {
                             uint8_t enc = body[0];
-                            char mime[16] = "image/jpeg";
-                            if (body[1] == 'P' && body[2] == 'N' && body[3] == 'G')
-                                snprintf(mime, sizeof(mime), "image/png");
                             size_t sp = 4;        /* encoding + 3-byte format */
                             sp++;                 /* picture type */
                             sp = id3_skip_string(body, len, sp, enc);
                             if (sp < len)
-                                write_cover_file(body + sp, len - sp, mime, ex);
+                                copy_cover(body + sp, len - sp, ex);
                         }
-                    } else if (ex && ex->want_cover && strcmp(id, "APIC") == 0) {
-                        const char *mime = "image/jpeg";
+                    } else if (ex && strcmp(id, "APIC") == 0) {
                         const uint8_t *data = NULL;
                         size_t dlen = 0;
-                        if (id3_picture(body, len, &mime, &data, &dlen)) {
-                            write_cover_file(data, dlen, mime, ex);
+                        if (id3_picture(body, len, &data, &dlen)) {
+                            copy_cover(data, dlen, ex);
                         }
-                    } else if (ex && ex->want_lyrics && strcmp(id, "TXXX") == 0) {
+                    } else if (ex && strcmp(id, "TXXX") == 0) {
                         if (len > 3 && !ex->lyrics) {
                             uint8_t enc = body[0];
                             size_t sp = id3_skip_string(body, len, 1, enc);
@@ -394,7 +381,6 @@ static void parse_mp3(const char *path, local_file_t *out, extras_t *ex)
                                                         len - sp);
                                         if (lyr[0]) {
                                             ex->lyrics = lyr;
-                                            ex->lyrics_len = strlen(lyr);
                                         } else {
                                             heap_caps_free(lyr);
                                         }
@@ -402,7 +388,7 @@ static void parse_mp3(const char *path, local_file_t *out, extras_t *ex)
                                 }
                             }
                         }
-                    } else if (ex && ex->want_lyrics &&
+                    } else if (ex &&
                                (strcmp(id, "USLT") == 0 || strcmp(id, "ULT") == 0)) {
                         if (len > 5) {
                             uint8_t enc = body[0];
@@ -417,7 +403,6 @@ static void parse_mp3(const char *path, local_file_t *out, extras_t *ex)
                                     decode_id3_text(lyr, lcap, enc, body + sp, len - sp);
                                     if (lyr[0]) {
                                         ex->lyrics = lyr;
-                                        ex->lyrics_len = strlen(lyr);
                                     } else {
                                         heap_caps_free(lyr);
                                     }
@@ -435,9 +420,10 @@ static void parse_mp3(const char *path, local_file_t *out, extras_t *ex)
         if (ver == 4 && (h[5] & 0x10)) tag_end += 10;
     }
 
-    if (!out->name[0] || !out->artist[0] || !out->album[0])
-        read_id3v1(f, out);
-    parse_mp3_stream_info(f, tag_end, file_size, out);
+    if (!ex) {
+        if (!out->name[0] || !out->artist[0] || !out->album[0]) read_id3v1(f, out);
+        parse_mp3_stream_info(f, tag_end, file_size, out);
+    }
     fclose(f);
 }
 
@@ -451,7 +437,7 @@ static void parse_flac(const char *path, local_file_t *out, extras_t *ex)
         return;
     }
     bool last = false;
-    while (!last) {
+    while (!last && !canceled(ex)) {
         uint8_t bh[4];
         if (fread(bh, 1, 4, f) != 4) break;
         last = (bh[0] & 0x80) != 0;
@@ -476,17 +462,17 @@ static void parse_flac(const char *path, local_file_t *out, extras_t *ex)
         } else if (type == 4 && len > 8 && len <= 2 * 1024 * 1024) {
             uint8_t *buf = heap_caps_malloc(len, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
             if (!buf) { fseek(f, len, SEEK_CUR); continue; }
-            size_t got = fread(buf, 1, len, f);
+            size_t got = read_metadata_bytes(f, buf, len, ex);
             if (got >= 8) {
                 uint32_t vl = le32(buf);
-                size_t p = 4 + vl;
-                if (p + 4 <= got) {
+                if (vl <= got - 8) {
+                    size_t p = 4 + vl;
                     uint32_t n = le32(buf + p);
                     p += 4;
-                    for (uint32_t i = 0; i < n && p + 4 <= got; i++) {
+                    for (uint32_t i = 0; i < n && p + 4 <= got && !canceled(ex); i++) {
                         uint32_t l = le32(buf + p);
                         p += 4;
-                        if (p + l > got) break;
+                        if (l > got - p) break;
                         const char *field = (const char *)buf + p;
                         size_t key_len = 0;
                         while (key_len < l && field[key_len] != '=') key_len++;
@@ -502,7 +488,7 @@ static void parse_flac(const char *path, local_file_t *out, extras_t *ex)
                             } else if (key_len == 5 && strncasecmp(field, "ALBUM", 5) == 0) {
                                 copy_utf8_trunc(out->album, sizeof(out->album), val, vlen);
                                 trim_text(out->album);
-                            } else if (ex && ex->want_lyrics && !ex->lyrics &&
+                            } else if (ex && !ex->lyrics &&
                                        ((key_len == 6 && strncasecmp(field, "LYRICS", 6) == 0) ||
                                         (key_len == 14 && strncasecmp(field, "UNSYNCEDLYRICS", 14) == 0))) {
                                 if (vlen > MAX_LYRICS_ALLOC) vlen = MAX_LYRICS_ALLOC;
@@ -514,7 +500,6 @@ static void parse_flac(const char *path, local_file_t *out, extras_t *ex)
                                     trim_text(lyr);
                                     if (lyr[0]) {
                                         ex->lyrics = lyr;
-                                        ex->lyrics_len = strlen(lyr);
                                     } else {
                                         heap_caps_free(lyr);
                                     }
@@ -527,22 +512,21 @@ static void parse_flac(const char *path, local_file_t *out, extras_t *ex)
             }
             heap_caps_free(buf);
             if (got < len) fseek(f, (long)(len - got), SEEK_CUR);
-        } else if (type == 6 && ex && ex->want_cover && len > 32 && len <= MAX_COVER_ALLOC) {
+        } else if (type == 6 && ex && !ex->cover && len > 32 && len <= MAX_COVER_ALLOC) {
             uint8_t *buf = heap_caps_malloc(len, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
             if (!buf) { fseek(f, len, SEEK_CUR); continue; }
-            size_t got = fread(buf, 1, len, f);
+            size_t got = read_metadata_bytes(f, buf, len, ex);
             if (got >= 32) {
                 size_t p = 4;                     /* picture type */
                 uint32_t mlen = be32(buf + p); p += 4;
-                if (mlen < 32 && p + mlen + 4 <= got) {
-                    const char *mime = (const char *)buf + p;
+                if (mlen <= got - p - 4) {
                     p += mlen;
                     uint32_t dlen = be32(buf + p); p += 4;
-                    if (p + dlen + 16 <= got) {
+                    if (got - p >= 20 && dlen <= got - p - 20) {
                         p += dlen + 16;            /* description + dimensions */
                         uint32_t plen = be32(buf + p); p += 4;
-                        if (p + plen <= got)
-                            write_cover_file(buf + p, plen, mime, ex);
+                        if (plen <= got - p)
+                            copy_cover(buf + p, plen, ex);
                     }
                 }
             }
@@ -630,46 +614,59 @@ void local_media_free(local_file_t *list)
     if (list) heap_caps_free(list);
 }
 
-void local_media_make_lrc_path(const char *audio_path, char *out, size_t out_len)
+static bool sidecar_path(const char *audio_path, const char *ext, char *out, size_t out_len)
 {
-    snprintf(out, out_len, "%s", audio_path);
-    char *dot = strrchr(out, '.');
-    if (dot && (size_t)(dot - out) + 5 < out_len) {
-        strcpy(dot, ".lrc");
-    }
-}
-
-bool local_media_extract_cover(const char *audio_path, char *out_path, size_t out_cap)
-{
-    if (!audio_path || !out_path || out_cap == 0) return false;
-    extras_t ex;
-    memset(&ex, 0, sizeof(ex));
-    ex.want_cover = true;
-    local_file_t tmp;
-    memset(&tmp, 0, sizeof(tmp));
-    read_metadata(audio_path, &tmp, &ex);
-    if (ex.lyrics) heap_caps_free(ex.lyrics);
-    if (ex.cover_path[0]) {
-        snprintf(out_path, out_cap, "%s", ex.cover_path);
-        return true;
-    }
-    return false;
-}
-
-bool local_media_load_lyrics(const char *audio_path, char **out, size_t *out_len)
-{
-    if (!audio_path || !out) return false;
-    extras_t ex;
-    memset(&ex, 0, sizeof(ex));
-    ex.want_lyrics = true;
-    local_file_t tmp;
-    memset(&tmp, 0, sizeof(tmp));
-    read_metadata(audio_path, &tmp, &ex);
-    if (!ex.lyrics || !ex.lyrics[0]) {
-        if (ex.lyrics) heap_caps_free(ex.lyrics);
-        return false;
-    }
-    *out = ex.lyrics;
-    if (out_len) *out_len = ex.lyrics_len;
+    const char *dot = strrchr(audio_path, '.');
+    if (!dot || (size_t)(dot - audio_path) + strlen(ext) >= out_len) return false;
+    snprintf(out, out_len, "%.*s%s", (int)(dot - audio_path), audio_path, ext);
     return true;
+}
+
+static uint8_t *read_sidecar(const char *path, const char *ext, size_t capacity,
+                             size_t *out_len, const extras_t *ex)
+{
+    char file[640];
+    if (canceled(ex) || !sidecar_path(path, ext, file, sizeof(file))) return NULL;
+    FILE *f = fopen(file, "rb");
+    if (!f) return NULL;
+    fseek(f, 0, SEEK_END);
+    long len = ftell(f);
+    rewind(f);
+    uint8_t *buf = NULL;
+    if (len > 0 && (size_t)len <= capacity) {
+        buf = heap_caps_malloc(len + 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (buf && read_metadata_bytes(f, buf, len, ex) != (size_t)len) {
+            heap_caps_free(buf);
+            buf = NULL;
+        }
+        if (buf) {
+            buf[len] = 0;
+            if (out_len) *out_len = (size_t)len;
+        }
+    }
+    fclose(f);
+    return buf;
+}
+
+void local_media_load_metadata(const char *path, local_metadata_t *out,
+                               bool (*cancel)(void *), void *cancel_user)
+{
+    extras_t ex = {.cancel = cancel, .cancel_user = cancel_user};
+    local_file_t tmp = {0};
+    read_metadata(path, &tmp, &ex);
+    if (!ex.lyrics) ex.lyrics = (char *)read_sidecar(path, ".lrc", MAX_LYRICS_ALLOC, NULL, &ex);
+    if (!ex.cover) {
+        static const char *const extensions[] = {".jpg", ".jpeg", ".png"};
+        for (size_t i = 0; i < sizeof(extensions) / sizeof(extensions[0]) && !ex.cover; i++) {
+            ex.cover = read_sidecar(path, extensions[i], MAX_COVER_ALLOC, &ex.cover_len, &ex);
+        }
+    }
+    if (canceled(&ex)) {
+        heap_caps_free(ex.lyrics);
+        heap_caps_free(ex.cover);
+        return;
+    }
+    out->lyrics = ex.lyrics;
+    out->cover = ex.cover;
+    out->cover_len = ex.cover_len;
 }
