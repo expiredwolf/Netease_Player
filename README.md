@@ -1,5 +1,30 @@
 # 网易云音乐 · ESP32-S3 有线播放器
 
+## English Overview
+
+**Netease_Player** is a high-fidelity wired network music player built around the **ESP32-S3-N16R8**, a **PCM5102A I²S DAC**, a **1.54" 240×240 ST7789** display running **LVGL 9**, and a microSD card for local media and input-method dictionaries. After signing in to a NetEase Cloud Music account — by scanning a QR code shown on the device, or through a LAN cookie form — it streams cloud playlists over a 32-bit stereo I²S path to line-level output.
+
+### Highlights
+
+- **Online library**: "Liked Songs", user and favourited playlists, 30 daily recommendations, and catalogue search by English or pinyin keywords.
+- **Quality**: standard / exhigh / lossless FLAC / spatial / **jymaster 192 kHz · 24-bit**, with automatic fallback when a track or link cannot carry the requested stream; 16/24/32-bit decoding with 24-bit samples left-aligned in 32-bit I²S slots.
+- **Playback UI**: album art, centred synced lyrics with YRC per-character highlighting, sample-rate and bit-depth read-out.
+- **Storage**: quality-aware downloads to `SD:/Music/Netease_Download` (ID3v2.4 or Vorbis comments, embedded cover, matching `.lrc`), plus recursive local MP3/FLAC playback from 44.1 to 192 kHz.
+- **Controls**: 5-way navigation switch and BACK / PLAY / NEXT / FAV buttons; on-screen 26-key and 9-key IME with full pinyin, Xiaohe double pinyin and phrase prediction.
+- **Networking**: up to 8 saved Wi-Fi profiles tried in most-recent order, automatic captive AP (`NeteasePlayer-XXXX` with a per-session password shown on screen), and a LAN web console for status, provisioning and login.
+- **Credentials**: stored in NVS, never compiled into the firmware; logging out wipes the account data.
+
+### Build
+
+- ESP-IDF **v6.1-beta1**, target `esp32s3`, 16 MB QIO flash, 8 MB octal PSRAM, 6 MB app partition (firmware ≈ 4.99 MB).
+- `idf.py set-target esp32s3` → `idf.py build` → `idf.py -p COM6 flash`
+
+Wiring tables, power and grounding notes, audio-output options and operating instructions are in the Chinese sections below.
+
+---
+
+## 中文简介
+
 基于 **ESP32-S3-N16R8 + PCM5102A + 1.54" 240×240 ST7789 + SD 卡 + 五向开关** 的高保真有线网络播放器。
 
 工程目录：`C:\Users\ExpiredWolf\VS_Code_Project\Netease_Player`
