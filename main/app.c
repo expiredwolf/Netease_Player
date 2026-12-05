@@ -45,6 +45,19 @@ static uint32_t s_web_qr_seq;
 static int64_t s_web_poll_ms;
 static uint32_t s_metadata_seq;
 static uint32_t s_play_request;
+static uint32_t s_audio_preload_requested;
+static uint32_t s_preload_seq;
+static struct {
+    uint32_t request;
+    uint32_t seq;
+    uint32_t generation;
+    int64_t expires_ms;
+    int64_t song_id;
+    char path[sizeof(((local_file_t *)0)->path)];
+    bool local_ready;
+    lyric_sheet_t *lyrics;
+    cover_image_t cover;
+} s_next_metadata;
 static bool s_playlists_loading;
 static bool s_playlists_waiting;
 static bool s_like_pending;
@@ -58,6 +71,9 @@ static pending_t s_pending;
 static portMUX_TYPE s_account_lock = portMUX_INITIALIZER_UNLOCKED;
 
 #define LOGOUT_HOLD_MS 1500
+#define NEXT_PRELOAD_WINDOW_MS 8000
+#define NEXT_METADATA_WINDOW_MS 16000
+#define NEXT_METADATA_TTL_MS 20000
 
 static int64_t now_ms(void)
 {
@@ -137,13 +153,46 @@ static void open_local_library(void)
     s_app.dirty = true;
 }
 
-static void schedule_track_metadata(void)
+static void discard_next_metadata(void)
 {
-    lyrics_clear();
-    cover_cache_clear();
+    if (!s_next_metadata.request) return;
+    lyrics_sheet_free(s_next_metadata.lyrics);
+    heap_caps_free(s_next_metadata.cover.data);
+    memset(&s_next_metadata, 0, sizeof(s_next_metadata));
+}
+
+static bool next_metadata_valid(void)
+{
+    if (!s_next_metadata.request || now_ms() >= s_next_metadata.expires_ms) return false;
+    if (s_next_metadata.path[0])
+        return sd_card_is_mounted() && s_next_metadata.generation == sd_card_mount_generation();
+    return s_next_metadata.generation == config_cookie_generation();
+}
+
+static void schedule_track_metadata(uint32_t previous_request)
+{
     s_metadata_seq++;
     s_app.meta_pending = true;
     s_app.meta_cover_pending = !s_app.local_mode;
+    bool match = s_next_metadata.request == previous_request && next_metadata_valid();
+    if (match && s_app.local_mode) {
+        match = strcmp(s_next_metadata.path, s_app.local_files[s_app.local_index].path) == 0;
+    } else if (match) {
+        match = !s_next_metadata.path[0] && s_next_metadata.song_id == s_app.queue[s_app.q_index].id;
+    }
+    bool have_lyrics = match && s_next_metadata.lyrics;
+    bool have_cover = match && cover_cache_take_image(&s_next_metadata.cover);
+    if (have_lyrics) lyrics_take(&s_next_metadata.lyrics);
+    else lyrics_clear();
+    if (!have_cover) cover_cache_clear();
+    if (match) {
+        s_app.meta_pending = s_app.local_mode ? !s_next_metadata.local_ready : !have_lyrics;
+        if (have_cover) s_app.meta_cover_pending = false;
+    }
+    if (have_lyrics || have_cover)
+        ESP_LOGI(TAG, "using preloaded %s metadata (lyrics=%d, cover=%d)",
+                 s_app.local_mode ? "local" : "online", have_lyrics, have_cover);
+    discard_next_metadata();
     s_app.meta_due_ms = now_ms() + 250;
     s_app.tick = 0;
     s_app.dirty = true;
@@ -180,8 +229,9 @@ static bool play_local_at(int index)
     ESP_LOGI(TAG, "local tags: title=%s artist=%s album=%s dur=%u rate=%u bits=%u ch=%u",
              f->name, f->artist, f->album, (unsigned)f->duration_ms,
              (unsigned)f->sample_rate, f->bits, f->channels);
+    uint32_t previous_request = player_get_request_id();
     s_play_request = player_play_file(f->path, f->duration_ms, f->sample_rate, f->bits, f->channels);
-    schedule_track_metadata();
+    schedule_track_metadata(previous_request);
     return true;
 }
 
@@ -221,8 +271,9 @@ static void play_online_at(int index)
 {
     s_app.q_index = index;
     const ne_track_t *track = &s_app.queue[index];
+    uint32_t previous_request = player_get_request_id();
     s_play_request = player_play(track->id, track->duration_ms, s_app.quality);
-    schedule_track_metadata();
+    schedule_track_metadata(previous_request);
     ESP_LOGI(TAG, "play %s", track->name);
 }
 
@@ -277,10 +328,80 @@ static void toggle_play(void)
         uint32_t request = player_toggle_pause();
         if (request != before) {
             s_play_request = request;
-            schedule_track_metadata();
+            schedule_track_metadata(before);
+        } else if (st == PLAYER_PAUSED) {
+            discard_next_metadata();
+            s_audio_preload_requested = 0;
         }
         s_app.dirty = true;
     }
+}
+
+static void preload_next_track(void)
+{
+    uint32_t request = s_play_request;
+    if (s_next_metadata.request &&
+        (s_next_metadata.request != player_get_request_id() || !next_metadata_valid()))
+        discard_next_metadata();
+    if (s_app.otg_active || !request) return;
+    uint32_t duration = player_get_duration_ms();
+    uint32_t position = player_get_position_ms();
+    uint32_t remaining = duration > position ? duration - position : 0;
+    bool tail_buffered = player_can_preload_next(request);
+    bool load_audio = s_audio_preload_requested != request && tail_buffered &&
+                      remaining <= NEXT_PRELOAD_WINDOW_MS;
+    bool load_metadata = s_next_metadata.request != request &&
+                         (tail_buffered || (duration && player_has_preload_headroom(request))) &&
+                         remaining <= NEXT_METADATA_WINDOW_MS;
+    if (!load_audio && !load_metadata) return;
+
+    const local_file_t *file = NULL;
+    const ne_track_t *track = NULL;
+    uint32_t generation;
+    if (s_app.local_mode) {
+        if (s_app.n_local < 2) return;
+        file = &s_app.local_files[(s_app.local_index + 1) % s_app.n_local];
+        generation = sd_card_mount_generation();
+    } else if (s_app.q_index >= 0 && s_app.q_index + 1 < s_app.n_queue) {
+        track = &s_app.queue[s_app.q_index + 1];
+        generation = config_cookie_generation();
+    } else {
+        return;
+    }
+    if (load_audio && file) {
+        player_preload_file(file->path, request);
+        s_audio_preload_requested = request;
+    } else if (load_audio) {
+        net_req_t audio = {
+            .type = NET_PRELOAD_SONG, .id = track->id, .quality = s_app.quality, .player_request = request,
+        };
+        if (net_request(&audio)) s_audio_preload_requested = request;
+    }
+    if (!load_metadata) return;
+
+    net_req_t next = {.seq = s_preload_seq + 1, .player_request = request, .preload = true};
+    if (file) {
+        next.type = NET_LOCAL_METADATA;
+        next.local_path = strdup(file->path);
+        if (!next.local_path) return;
+        next.card_generation = generation;
+        next.duration_ms = file->duration_ms;
+    } else {
+        next.type = NET_PRELOAD_METADATA;
+        next.id = track->id;
+        snprintf(next.cover, sizeof(next.cover), "%s", track->cover_url);
+    }
+    if (!net_request(&next)) {
+        if (file) heap_caps_free(next.local_path);
+        return;
+    }
+    s_preload_seq = next.seq;
+    s_next_metadata.request = request;
+    s_next_metadata.seq = next.seq;
+    s_next_metadata.generation = generation;
+    s_next_metadata.expires_ms = now_ms() + NEXT_METADATA_TTL_MS;
+    s_next_metadata.song_id = next.id;
+    if (file) snprintf(s_next_metadata.path, sizeof(s_next_metadata.path), "%s", file->path);
 }
 
 static void toggle_like(void)
@@ -447,16 +568,11 @@ static void handle_back(void)
         toast("已取消");
         return;
     }
-    player_state_t state = player_get_state();
-    bool high_rate = s_app.screen == SCR_NOW && state == PLAYER_PLAYING &&
-                     player_get_sample_rate() >= 96000;
-    if ((state == PLAYER_LOADING || state == PLAYER_BUFFERING || high_rate) && player_abort()) {
+    if (s_app.screen == SCR_NOW && player_abort_blocked()) {
         s_metadata_seq++;
         s_app.meta_pending = false;
         s_app.meta_cover_pending = false;
-        if (s_app.screen == SCR_NOW) s_app.dirty = true;
-        else toast("已暂停");
-        return;
+        toast("已暂停");
     }
     switch (s_app.screen) {
         case SCR_PLAYLISTS: s_app.screen = SCR_HOME; break;
@@ -655,6 +771,7 @@ static void reset_cloud_state(void)
     s_app.n_liked = 0;
     if (!s_app.local_mode) {
         if (s_app.n_queue) player_stop();
+        discard_next_metadata();
         heap_caps_free(s_app.queue);
         s_app.queue = NULL;
         s_app.n_queue = 0;
@@ -978,11 +1095,35 @@ static void handle_web_login_result(const net_result_t *res)
     s_app.dirty = true;
 }
 
+static void cache_next_metadata(net_result_t *res)
+{
+    if (res->err != ESP_OK || res->seq != s_next_metadata.seq ||
+        s_next_metadata.request != player_get_request_id() || !next_metadata_valid()) return;
+    if (res->lyrics) {
+        lyrics_sheet_free(s_next_metadata.lyrics);
+        s_next_metadata.lyrics = res->lyrics;
+        res->lyrics = NULL;
+    }
+    if (res->cover.data) {
+        heap_caps_free(s_next_metadata.cover.data);
+        s_next_metadata.cover = res->cover;
+        res->cover = (cover_image_t){0};
+    }
+    if (res->type == NET_LOCAL_METADATA) s_next_metadata.local_ready = res->local_ready;
+    ESP_LOGI(TAG, "prepared next %s metadata (lyrics=%d, cover=%d)",
+             s_next_metadata.path[0] ? "local" : "online",
+             s_next_metadata.lyrics != NULL, s_next_metadata.cover.data != NULL);
+}
+
 static void handle_net_result(net_result_t *res)
 {
     bool web_login = res->type == NET_LOGIN_QR_START || res->type == NET_LOGIN_QR_POLL ||
                      res->type == NET_LOGIN_COOKIE;
     if (!web_login && res->type != NET_LOCAL_METADATA && res->cookie_generation != s_cookie_generation) return;
+    if (res->preload) {
+        cache_next_metadata(res);
+        return;
+    }
     switch (res->type) {
         case NET_LOGIN_QR_START:
         case NET_LOGIN_QR_POLL:
@@ -1054,8 +1195,8 @@ static void handle_net_result(net_result_t *res)
             }
             break;
         case NET_LYRICS:
-            if (res->seq == s_metadata_seq && res->err == ESP_OK) {
-                lyrics_load_remote(res->lyrics.lrc, res->lyrics.yrc);
+            if (res->seq == s_metadata_seq && res->err == ESP_OK && res->lyrics) {
+                lyrics_take(&res->lyrics);
                 s_app.dirty = true;
             }
             break;
@@ -1068,11 +1209,14 @@ static void handle_net_result(net_result_t *res)
         case NET_LOCAL_METADATA:
             if (res->seq == s_metadata_seq && s_app.local_mode && !s_app.otg_active &&
                 sd_card_is_mounted() && res->card_generation == sd_card_mount_generation()) {
-                if (res->local_lyrics) lyrics_load_text(res->local_lyrics, s_app.queue[0].duration_ms);
+                if (res->lyrics) lyrics_take(&res->lyrics);
                 cover_cache_take_image(&res->cover);
                 s_app.dirty = true;
             }
             break;
+        case NET_PRELOAD_SONG:
+        case NET_PRELOAD_METADATA:
+            break;  /* Only the individual metadata results return through this queue. */
     }
 }
 
@@ -1308,8 +1452,10 @@ static void debug_print_status(void)
              (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL),
              (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
              (unsigned)uxTaskGetStackHighWaterMark(NULL));
-    char lyric_now[192] = "";
-    lyrics_current(player_get_position_ms(), lyric_now, sizeof(lyric_now), NULL, 0);
+    uint32_t lyric_ms = player_get_audible_position_ms();
+    char lyric_now[LYRIC_LINE_MAX];
+    lyric_highlight_t highlight;
+    lyrics_current(lyric_ms, lyric_now, sizeof(lyric_now), &highlight);
     ESP_LOGI(TAG, "DBG cover=%u bytes lyrics=%d tick=%u dirty=%d toast=%s logout=%d/%d otg=%d/%d vol=%d/%d",
              cover ? (unsigned)cover->len : 0, lyrics_count(), (unsigned)s_app.tick,
              s_app.dirty ? 1 : 0, s_app.toast,
@@ -1317,6 +1463,8 @@ static void debug_print_status(void)
              s_app.otg_prompt ? 1 : 0, s_app.otg_active ? 1 : 0,
              s_app.volume, s_app.vol_overlay ? 1 : 0);
     ESP_LOGI(TAG, "DBG lyric=%s", lyric_now);
+    ESP_LOGI(TAG, "DBG lyric time=%u word=%u+%u", (unsigned)lyric_ms,
+             (unsigned)highlight.offset, (unsigned)highlight.length);
     if (s_app.screen == SCR_WEB) ESP_LOGI(TAG, "DBG login_qr=%d", s_app.web_qr_status);
 }
 
@@ -1332,6 +1480,7 @@ void app_run(void)
     s_app.brightness = config_get_brightness();
     s_app.portal = wifi_manager_portal_active();
     s_cookie_generation = config_cookie_generation();
+    lyrics_clear();
 
     s_player_events = xQueueCreate(8, sizeof(player_event_t));
     s_debug_q = xQueueCreate(8, sizeof(app_debug_cmd_t));
@@ -1389,6 +1538,7 @@ void app_run(void)
         }
 
         int64_t now = now_ms();
+        preload_next_track();
         if ((s_app.meta_pending || s_app.meta_cover_pending) && now >= s_app.meta_due_ms) {
             player_state_t mst = player_get_state();
             if (mst == PLAYER_ERROR || mst == PLAYER_IDLE || s_app.otg_active ||
@@ -1402,12 +1552,15 @@ void app_run(void)
                     net_req_t meta = {
                         .type = NET_LOCAL_METADATA, .seq = s_metadata_seq,
                         .player_request = s_play_request, .card_generation = sd_card_mount_generation(),
+                        .duration_ms = track->duration_ms,
                         .local_path = strdup(s_app.local_files[s_app.local_index].path),
                     };
                     if (meta.local_path && net_request(&meta)) s_app.meta_pending = false;
                     else heap_caps_free(meta.local_path);
                 } else if (s_app.meta_pending) {
-                    net_req_t lr = {.type = NET_LYRICS, .id = track->id, .seq = s_metadata_seq};
+                    net_req_t lr = {
+                        .type = NET_LYRICS, .id = track->id, .seq = s_metadata_seq, .player_request = s_play_request,
+                    };
                     if (net_request(&lr)) s_app.meta_pending = false;
                 }
                 if (s_app.meta_cover_pending && !s_app.local_mode) {

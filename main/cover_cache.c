@@ -14,13 +14,14 @@ static const char *TAG = "cover";
 static cover_image_t s_image;
 static unsigned s_generation;
 
-esp_err_t cover_cache_fetch(const char *url, http_response_t *image)
+esp_err_t cover_cache_fetch(const char *url, http_response_t *image,
+                            http_cancel_cb_t cancel, void *cancel_user)
 {
     if (!url || !url[0]) return ESP_ERR_INVALID_ARG;
     char full[TRACK_COVER_LEN + 24];
     int n = snprintf(full, sizeof(full), "%s%cparam=120y120", url, strchr(url, '?') ? '&' : '?');
     if (n < 0 || n >= sizeof(full)) return ESP_ERR_INVALID_SIZE;
-    esp_err_t err = http_request(full, NULL, NULL, NULL, image, 512 * 1024);
+    esp_err_t err = http_request_cancelable(full, NULL, NULL, NULL, image, 512 * 1024, cancel, cancel_user);
     return err == ESP_OK && image->status != 200 ? ESP_ERR_INVALID_RESPONSE : err;
 }
 
@@ -111,7 +112,7 @@ void cover_prepare(cover_image_t *image, http_cancel_cb_t cancel, void *cancel_u
 
 bool cover_cache_take_image(cover_image_t *image)
 {
-    if (!image->data) return false;
+    if (!image->data || !image->prepared) return false;
     cover_cache_clear();
     s_image = *image;
     *image = (cover_image_t){0};

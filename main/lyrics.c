@@ -4,25 +4,38 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include <string.h>
+#include <strings.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <ctype.h>
 
 static const char *TAG = "lyrics";
 #define MAX_LINES 800
+#define MAX_WORDS 64
+
+typedef struct {
+    uint32_t start_ms;
+    uint32_t end_ms;
+    uint16_t offset;
+    uint16_t length;
+} lyric_word_t;
 
 typedef struct {
     uint32_t start_ms;
     uint16_t order;
     char text[LYRIC_LINE_MAX];
-    uint16_t word_off[64];   /* byte offset in text */
-    uint32_t word_ms[64];    /* absolute start time */
+    lyric_word_t words[MAX_WORDS];
     uint8_t word_count;
 } lyric_line_t;
 
-static lyric_line_t *s_lines;
-static int s_count;
-static int s_capacity;
+struct lyric_sheet {
+    lyric_line_t *lines;
+    int count;
+    int capacity;
+    int32_t lrc_offset_ms;
+};
+
+static lyric_sheet_t *s_current;
 static SemaphoreHandle_t s_lock;
 static bool s_lock_init;
 
@@ -132,9 +145,9 @@ static size_t text_bytes(const char *text, size_t capacity)
     return n;
 }
 
-static lyric_line_t *add_line(uint32_t start, const char *text)
+static lyric_line_t *add_line(lyric_sheet_t *sheet, uint32_t start, const char *text)
 {
-    if (s_count == MAX_LINES) return NULL;
+    if (sheet->count == MAX_LINES) return NULL;
     text = skip_space(text);
     if (!*text) return NULL;
     char cleaned[LYRIC_LINE_MAX];
@@ -144,19 +157,19 @@ static lyric_line_t *add_line(uint32_t start, const char *text)
     strip_translation(cleaned);
     len = trim_end(cleaned);
     if (!len) return NULL;
-    if (s_count == s_capacity) {
-        int cap = s_capacity ? s_capacity * 2 : 32;
+    if (sheet->count == sheet->capacity) {
+        int cap = sheet->capacity ? sheet->capacity * 2 : 32;
         if (cap > MAX_LINES) cap = MAX_LINES;
-        lyric_line_t *lines = heap_caps_realloc(s_lines, cap * sizeof(*s_lines),
+        lyric_line_t *lines = heap_caps_realloc(sheet->lines, cap * sizeof(*lines),
                                                MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
         if (!lines) return NULL;
-        s_lines = lines;
-        s_capacity = cap;
+        sheet->lines = lines;
+        sheet->capacity = cap;
     }
-    lyric_line_t *l = &s_lines[s_count];
+    lyric_line_t *l = &sheet->lines[sheet->count];
     memset(l, 0, sizeof(*l));
     l->start_ms = start;
-    l->order = s_count++;
+    l->order = sheet->count++;
     memcpy(l->text, cleaned, len + 1);
     return l;
 }
@@ -183,7 +196,7 @@ static const char *parse_time(const char *p, uint32_t *time)
     return end + 1;
 }
 
-static void parse_lrc(const char *raw)
+static void parse_lrc(lyric_sheet_t *sheet, const char *raw)
 {
     if (!raw) return;
     char *copy = heap_caps_malloc(strlen(raw) + 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
@@ -192,19 +205,43 @@ static void parse_lrc(const char *raw)
     char *save = NULL;
     for (char *line = strtok_r(copy, "\r\n", &save); line; line = strtok_r(NULL, "\r\n", &save)) {
         const char *first = skip_space(line);
+        if (strncasecmp(first, "[offset:", 8) == 0) {
+            const char *number = first + 8;
+            char *end;
+            long long offset = strtoll(number, &end, 10);
+            if (end != number && *skip_space(end) == ']' && offset >= INT32_MIN && offset <= INT32_MAX)
+                sheet->lrc_offset_ms = (int32_t)offset;
+            continue;
+        }
         const char *text = first;
         const char *after;
         uint32_t time;
         while ((after = parse_time(text, &time)) != NULL) text = after;
         for (const char *tag = first; tag < text;) {
             tag = parse_time(tag, &time);
-            add_line(time, text);
+            add_line(sheet, time, text);
         }
     }
     heap_caps_free(copy);
 }
 
-static void parse_yrc(const char *raw)
+/* YRC word boundaries are absolute times. Only a complete tag ends a word,
+ * since the lyric itself can contain text like "(2020)". */
+static const char *parse_word_tag(const char *tag, lyric_word_t *word)
+{
+    unsigned start, duration;
+    int consumed = 0;
+    if (sscanf(tag, "(%u,%u,%*d)%n", &start, &duration, &consumed) != 2 || !consumed) {
+        if (sscanf(tag, "(%u,%u)%n", &start, &duration, &consumed) != 2 || !consumed) return NULL;
+    }
+    uint64_t end = (uint64_t)start + duration;
+    *word = (lyric_word_t){
+        .start_ms = start, .end_ms = end > UINT32_MAX ? UINT32_MAX : (uint32_t)end,
+    };
+    return tag + consumed;
+}
+
+static void parse_yrc(lyric_sheet_t *sheet, const char *raw)
 {
     if (!raw) return;
     char *copy = heap_caps_malloc(strlen(raw) + 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
@@ -214,94 +251,112 @@ static void parse_yrc(const char *raw)
     for (char *line = strtok_r(copy, "\r\n", &save); line; line = strtok_r(NULL, "\r\n", &save)) {
         line = (char *)skip_space(line);
         if (line[0] != '[') continue;
-        unsigned start = 0, dur = 0;
-        if (sscanf(line, "[%u,%u]", &start, &dur) != 2) continue;
-        char *p = strchr(line, ']');
-        if (!p) continue;
-        p++;
-        lyric_line_t tmp;
-        memset(&tmp, 0, sizeof(tmp));
-        tmp.start_ms = start;
-        while (*p == '(') {
-            unsigned ws = 0, wd = 0, flag = 0;
-            int n = sscanf(p, "(%u,%u,%u)", &ws, &wd, &flag);
-            if (n < 2) break;
-            char *close = strchr(p, ')');
-            if (!close) break;
-            p = close + 1;
-            char *next = strchr(p, '(');
-            while (next && !isdigit((unsigned char)next[1])) next = strchr(next + 1, '(');
+        unsigned start;
+        int consumed = 0;
+        if (sscanf(line, "[%u,%*u]%n", &start, &consumed) != 1 || !consumed) continue;
+        lyric_line_t tmp = {0};
+        lyric_word_t word;
+        const char *p = parse_word_tag(skip_space(line + consumed), &word);
+        size_t off = 0;
+        while (p) {
+            lyric_word_t next_word;
+            const char *next_text = NULL;
+            const char *next = strchr(p, '(');
+            while (next && !(next_text = parse_word_tag(next, &next_word))) next = strchr(next + 1, '(');
             size_t len = next ? (size_t)(next - p) : strlen(p);
-            size_t off = strlen(tmp.text);
             size_t room = sizeof(tmp.text) - 1 - off;
             size_t copied = len <= room ? len : text_bytes(p, room);
             memcpy(tmp.text + off, p, copied);
-            tmp.text[off + copied] = 0;
-            if (tmp.word_count < 64 && copied) {
-                tmp.word_off[tmp.word_count] = (uint16_t)off;
-                tmp.word_ms[tmp.word_count] = ws;
-                tmp.word_count++;
+            if (tmp.word_count < MAX_WORDS && copied) {
+                word.offset = (uint16_t)off;
+                word.length = (uint16_t)copied;
+                tmp.words[tmp.word_count++] = word;
             }
-            if (!next || copied < len) break;
-            p = next;
+            off += copied;
+            if (!next_text || copied < len) break;
+            word = next_word;
+            p = next_text;
         }
-        if (tmp.text[0]) {
-            const size_t leading = skip_space(tmp.text) - tmp.text;
-            lyric_line_t *dst = add_line(tmp.start_ms, tmp.text);
-            if (dst) {
-                size_t len = strlen(dst->text);
-                for (int i = 0; i < tmp.word_count && tmp.word_off[i] < len + leading; i++) {
-                    dst->word_off[i] = tmp.word_off[i] > leading ? tmp.word_off[i] - leading : 0;
-                    dst->word_ms[i] = tmp.word_ms[i];
-                    dst->word_count++;
-                }
+        lyric_line_t *dst = add_line(sheet, start, tmp.text);
+        if (dst) {
+            size_t leading = skip_space(tmp.text) - tmp.text;
+            size_t limit = leading + strlen(dst->text);
+            for (int i = 0; i < tmp.word_count && tmp.words[i].offset < limit; i++) {
+                word = tmp.words[i];
+                size_t begin = word.offset > leading ? word.offset : leading;
+                size_t end = (size_t)word.offset + word.length;
+                if (end > limit) end = limit;
+                if (begin >= end) continue;
+                word.offset = (uint16_t)(begin - leading);
+                word.length = (uint16_t)(end - begin);
+                dst->words[dst->word_count++] = word;
             }
         }
     }
     heap_caps_free(copy);
 }
 
-static void sort_lines(void)
+static lyric_sheet_t *finish_sheet(lyric_sheet_t *sheet)
 {
-    if (s_count <= 1) return;
-    qsort(s_lines, s_count, sizeof(*s_lines), cmp_line);
+    if (sheet->count == 0) {
+        lyrics_sheet_free(sheet);
+        return NULL;
+    }
+    lyric_line_t *lines = sheet->lines;
+    qsort(lines, sheet->count, sizeof(*lines), cmp_line);
     /* The earliest entry in the file wins when the same timestamp has a
      * second line (translation), even when translations are appended later. */
     int count = 1;
-    for (int i = 1; i < s_count; i++) {
-        if (s_lines[i].start_ms == s_lines[count - 1].start_ms) continue;
-        if (i != count) s_lines[count] = s_lines[i];
+    for (int i = 1; i < sheet->count; i++) {
+        if (lines[i].start_ms == lines[count - 1].start_ms) continue;
+        if (i != count) lines[count] = lines[i];
         count++;
     }
-    s_count = count;
+    sheet->count = count;
+    return sheet;
 }
 
-static void clear_lines(void)
+void lyrics_sheet_free(lyric_sheet_t *sheet)
 {
-    heap_caps_free(s_lines);
-    s_lines = NULL;
-    s_count = 0;
-    s_capacity = 0;
+    if (!sheet) return;
+    heap_caps_free(sheet->lines);
+    heap_caps_free(sheet);
+}
+
+void lyrics_take(lyric_sheet_t **sheet)
+{
+    lock();
+    lyric_sheet_t *old = s_current;
+    s_current = *sheet;
+    int count = s_current ? s_current->count : 0;
+    *sheet = NULL;
+    unlock();
+    lyrics_sheet_free(old);
+    if (count) ESP_LOGI(TAG, "loaded %d lyric lines", count);
 }
 
 void lyrics_clear(void)
 {
-    lock();
-    clear_lines();
-    unlock();
+    lyric_sheet_t *empty = NULL;
+    lyrics_take(&empty);
+}
+
+lyric_sheet_t *lyrics_prepare_remote(const char *lrc, const char *yrc)
+{
+    if ((!lrc || !lrc[0]) && (!yrc || !yrc[0])) return NULL;
+    lyric_sheet_t *sheet = heap_caps_calloc(1, sizeof(*sheet), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!sheet) return NULL;
+    parse_yrc(sheet, yrc);
+    if (sheet->count == 0) parse_lrc(sheet, lrc);
+    return finish_sheet(sheet);
 }
 
 esp_err_t lyrics_load_remote(const char *lrc, const char *yrc)
 {
-    lock();
-    clear_lines();
-    if (yrc && yrc[0]) parse_yrc(yrc);
-    if (s_count == 0 && lrc && lrc[0]) parse_lrc(lrc);
-    sort_lines();
-    int count = s_count;
-    unlock();
-    ESP_LOGI(TAG, "loaded %d lyric lines", count);
-    return count ? ESP_OK : ESP_ERR_NOT_FOUND;
+    lyric_sheet_t *sheet = lyrics_prepare_remote(lrc, yrc);
+    esp_err_t err = sheet ? ESP_OK : ESP_ERR_NOT_FOUND;
+    lyrics_take(&sheet);
+    return err;
 }
 
 esp_err_t lyrics_load_file(const char *path)
@@ -317,14 +372,9 @@ esp_err_t lyrics_load_file(const char *path)
     size_t got = fread(buf, 1, (size_t)n, f);
     fclose(f);
     buf[got] = 0;
-    lock();
-    clear_lines();
-    parse_lrc(buf);
-    sort_lines();
-    int count = s_count;
-    unlock();
+    esp_err_t err = lyrics_load_remote(buf, NULL);
     heap_caps_free(buf);
-    return count ? ESP_OK : ESP_ERR_NOT_FOUND;
+    return err;
 }
 
 static bool has_timed_line(const char *text)
@@ -338,7 +388,7 @@ static bool has_timed_line(const char *text)
 
 /* Embedded USLT / FLAC LYRICS often have no timestamps.  Distribute those
  * lines evenly across the track so they can still be shown in order. */
-static void parse_plain(const char *raw, uint32_t duration_ms)
+static void parse_plain(lyric_sheet_t *sheet, const char *raw, uint32_t duration_ms)
 {
     if (!raw) return;
     char *copy = heap_caps_malloc(strlen(raw) + 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
@@ -348,87 +398,85 @@ static void parse_plain(const char *raw, uint32_t duration_ms)
     char *save = NULL;
     for (char *p = strtok_r(copy, "\r\n", &save); p; p = strtok_r(NULL, "\r\n", &save)) {
         const char *text = skip_space(p);
-        if (*text != '[') add_line(0, text);
+        if (*text != '[') add_line(sheet, 0, text);
     }
     heap_caps_free(copy);
-    if (!s_count) return;
+    if (!sheet->count) return;
     uint32_t usable = duration_ms > 6000 ? duration_ms - 4000 : 176000;
-    uint32_t step = usable / (uint32_t)s_count;
+    uint32_t step = usable / (uint32_t)sheet->count;
     if (step < 1200) step = 1200;
-    for (int i = 0; i < s_count; i++) s_lines[i].start_ms = 2000 + (uint32_t)i * step;
+    for (int i = 0; i < sheet->count; i++) sheet->lines[i].start_ms = 2000 + (uint32_t)i * step;
+}
+
+lyric_sheet_t *lyrics_prepare_text(const char *text, uint32_t duration_ms)
+{
+    if (!text || !text[0]) return NULL;
+    lyric_sheet_t *sheet = heap_caps_calloc(1, sizeof(*sheet), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!sheet) return NULL;
+    if (has_timed_line(text)) parse_lrc(sheet, text);
+    else parse_plain(sheet, text, duration_ms);
+    return finish_sheet(sheet);
 }
 
 esp_err_t lyrics_load_text(const char *text, uint32_t duration_ms)
 {
     if (!text || !text[0]) return ESP_ERR_INVALID_ARG;
-    lock();
-    clear_lines();
-    if (has_timed_line(text)) parse_lrc(text);
-    else parse_plain(text, duration_ms);
-    sort_lines();
-    int n = s_count;
-    unlock();
-    ESP_LOGI(TAG, "loaded %d embedded lyric lines", n);
-    return n ? ESP_OK : ESP_ERR_NOT_FOUND;
+    lyric_sheet_t *sheet = lyrics_prepare_text(text, duration_ms);
+    esp_err_t err = sheet ? ESP_OK : ESP_ERR_NOT_FOUND;
+    lyrics_take(&sheet);
+    return err;
 }
 
 int lyrics_count(void)
 {
     lock();
-    int n = s_count;
+    int n = s_current ? s_current->count : 0;
     unlock();
     return n;
 }
 
 const char *lyrics_line(int index)
 {
-    if (index < 0 || index >= s_count) return "";
-    return s_lines[index].text;
+    if (!s_current || index < 0 || index >= s_current->count) return "";
+    return s_current->lines[index].text;
 }
 
-int lyrics_current(uint32_t pos_ms, char *now, size_t now_len, char *next, size_t next_len)
+int lyrics_current(uint32_t pos_ms, char *now, size_t now_len, lyric_highlight_t *highlight)
 {
     lock();
-    int idx = -1;
-    for (int i = 0; i < s_count; i++) {
-        if (s_lines[i].start_ms <= pos_ms) idx = i;
-        else break;
+    /* Positive LRC offsets advance the lyric clock. YRC uses its own absolute times. */
+    const lyric_sheet_t *sheet = s_current;
+    int64_t time = (int64_t)pos_ms + (sheet ? sheet->lrc_offset_ms : 0);
+    int count = sheet ? sheet->count : 0;
+    int lo = 0, hi = count;
+    while (lo < hi) {
+        int mid = lo + (hi - lo) / 2;
+        if (sheet->lines[mid].start_ms <= time) lo = mid + 1;
+        else hi = mid;
     }
-    /* Before the first timestamp, show the first lyric instead of
-     * "暂无歌词"; once playback reaches it, normal timing takes over. */
-    if (idx < 0 && s_count > 0) idx = 0;
+    /* Preview the first line before its timestamp without highlighting it. */
+    int idx = lo > 0 ? lo - 1 : (count > 0 ? 0 : -1);
+    const lyric_line_t *line = idx >= 0 ? &sheet->lines[idx] : NULL;
+    const char *text = line ? line->text : "";
+    size_t len = strlen(text);
     if (now && now_len) {
-        snprintf(now, now_len, "%s", idx >= 0 ? s_lines[idx].text : "");
+        if (len >= now_len) len = text_bytes(text, now_len - 1);
+        memcpy(now, text, len);
+        now[len] = '\0';
     }
-    if (next && next_len) {
-        int ni = idx + 1;
-        snprintf(next, next_len, "%s", ni < s_count ? s_lines[ni].text : "");
+    if (highlight) {
+        *highlight = (lyric_highlight_t){.timed = line && line->word_count > 0};
+        if (lo > 0) {
+            for (int i = line->word_count - 1; i >= 0; i--) {
+                const lyric_word_t *word = &line->words[i];
+                if (time < word->start_ms || time >= word->end_ms || word->offset >= len) continue;
+                highlight->offset = word->offset;
+                size_t available = len - word->offset;
+                highlight->length = word->length <= available ? word->length : (uint16_t)available;
+                break;
+            }
+        }
     }
     unlock();
     return idx;
-}
-
-int lyrics_word_at(uint32_t pos_ms, int *offset, int *length)
-{
-    lock();
-    int idx = -1;
-    for (int i = 0; i < s_count; i++) {
-        if (s_lines[i].start_ms <= pos_ms) idx = i;
-        else break;
-    }
-    if (idx < 0) { unlock(); return -1; }
-    lyric_line_t *l = &s_lines[idx];
-    int w = -1;
-    for (int i = 0; i < l->word_count; i++) {
-        if (l->word_ms[i] <= pos_ms) w = i;
-        else break;
-    }
-    if (w >= 0) {
-        int start = l->word_off[w];
-        int end = (w + 1 < l->word_count) ? l->word_off[w + 1] : (int)strlen(l->text);
-        if (offset) *offset = start;
-        if (length) *length = end - start;
-    }
-    unlock();
-    return w;
 }

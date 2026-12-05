@@ -3,6 +3,7 @@
 #include "config_store.h"
 #include "netease.h"
 #include "sd_card.h"
+#include "wifi_manager.h"
 #include "esp_audio_simple_dec.h"
 #include "esp_audio_simple_dec_default.h"
 #include "esp_audio_dec_default.h"
@@ -28,6 +29,8 @@ static const char *TAG = "player";
 static atomic_uint s_request_id;
 
 #define STREAM_BLOCK_BYTES 8192
+#define NETWORK_STALL_US 150000
+#define PRELOAD_TTL_US 12000000
 
 /* A newer play, stop or abort invalidates all work for the old request. */
 static bool interrupted(void *arg)
@@ -117,10 +120,19 @@ static size_t ring_read(byte_ring_t *r, uint8_t *dst, size_t len)
 /* ------------------------------------------------------------------ */
 /* stream session                                                     */
 /* ------------------------------------------------------------------ */
+typedef enum {
+    PRELOAD_FILLING,
+    PRELOAD_ADOPTED,
+    PRELOAD_EXPIRED,
+} preload_state_t;
+
 typedef struct {
     atomic_bool abort;
     atomic_bool done;
+    atomic_int preload_state;
+    atomic_uint refs;
     uint32_t request;
+    int64_t preload_until_us;
     int http_status;
     int64_t content_length;
     char error[96];
@@ -132,8 +144,21 @@ typedef struct {
 
 static bool stream_stopped(stream_session_t *s)
 {
-    return atomic_load(&s->abort) || interrupted(&s->request) ||
-           (s->local && !sd_card_is_mounted());
+    if (atomic_load(&s->abort) || (s->local && !sd_card_is_mounted())) return true;
+    if (!s->preload_until_us) return interrupted(&s->request);
+    int state = atomic_load(&s->preload_state);
+    if (state == PRELOAD_FILLING && esp_timer_get_time() >= s->preload_until_us) {
+        if (atomic_compare_exchange_strong(&s->preload_state, &state, PRELOAD_EXPIRED)) return true;
+    }
+    return state == PRELOAD_EXPIRED;
+}
+
+static void release_stream(stream_session_t *s)
+{
+    if (atomic_fetch_sub(&s->refs, 1) == 1) {
+        ring_destroy(&s->ring);
+        heap_caps_free(s);
+    }
 }
 
 static void finish_stream(stream_session_t *s, uint8_t *tmp)
@@ -141,6 +166,7 @@ static void finish_stream(stream_session_t *s, uint8_t *tmp)
     heap_caps_free(tmp);
     ESP_LOGI(TAG, "stream task finished%s%s", s->error[0] ? ": " : "", s->error);
     atomic_store(&s->done, true);
+    release_stream(s);
     vTaskDelete(NULL);
 }
 
@@ -389,13 +415,30 @@ typedef struct {
     char path[640];
 } player_cmd_t;
 
+typedef struct {
+    stream_session_t *stream;
+    uint32_t request;
+    uint32_t generation;
+    int64_t song_id;
+    int quality;
+    int actual_quality;
+    size_t prebuffer;
+    char type[8];
+} preloaded_track_t;
+
 static QueueHandle_t s_cmdq;
 static QueueHandle_t s_events;
 static SemaphoreHandle_t s_control_lock;
 static player_cmd_t s_last_play;
+/* Protected by s_control_lock; owns one reference until taken or discarded. */
+static preloaded_track_t s_preloaded;
 static i2s_chan_handle_t s_tx;
 static atomic_int s_state = PLAYER_IDLE;
 static volatile uint32_t s_position_ms;
+static uint32_t s_dma_frames;
+/* Updated with the submitted position under s_control_lock. */
+static int64_t s_pcm_written_us;
+static uint32_t s_audible_position_ms;
 static volatile uint32_t s_duration_ms;
 static volatile uint32_t s_sample_rate;
 static volatile uint32_t s_i2s_rate;
@@ -403,9 +446,15 @@ static volatile int s_bits_per_sample;
 static atomic_int s_volume = AUDIO_DEFAULT_VOLUME;
 static int s_gain = AUDIO_DEFAULT_VOLUME * 1024 / 100;
 static atomic_bool s_paused;
+static atomic_uint s_buffered_tail_request;
+static atomic_uint s_preload_headroom_request;
+static int64_t s_buffering_since_us;
+static bool s_buffering_for_network;
 static char s_error[96];
 static portMUX_TYPE s_id_lock = portMUX_INITIALIZER_UNLOCKED;
 static int64_t s_song_id;
+
+static void discard_preloaded(void);
 
 static void post_event(player_event_type_t type, uint32_t request)
 {
@@ -416,7 +465,23 @@ static void post_event(player_event_type_t type, uint32_t request)
 static void publish_state(uint32_t request, player_state_t state)
 {
     xSemaphoreTake(s_control_lock, portMAX_DELAY);
-    if (!interrupted(&request) && atomic_load(&s_state) != PLAYER_ERROR) atomic_store(&s_state, state);
+    if (!interrupted(&request) && atomic_load(&s_state) != PLAYER_ERROR) {
+        if (state == PLAYER_BUFFERING) {
+            s_buffering_since_us = esp_timer_get_time();
+            s_buffering_for_network = false;
+        }
+        atomic_store(&s_state, state);
+    }
+    xSemaphoreGive(s_control_lock);
+}
+
+static void note_network_input_wait(uint32_t request)
+{
+    if (atomic_load(&s_state) != PLAYER_BUFFERING) return;
+    xSemaphoreTake(s_control_lock, portMAX_DELAY);
+    if (!interrupted(&request) && atomic_load(&s_state) == PLAYER_BUFFERING) {
+        s_buffering_for_network = true;
+    }
     xSemaphoreGive(s_control_lock);
 }
 
@@ -426,6 +491,7 @@ static void set_error_state(uint32_t request, const char *msg)
     if (!interrupted(&request)) {
         snprintf(s_error, sizeof(s_error), "%s", msg ? msg : "播放失败");
         atomic_store(&s_state, PLAYER_ERROR);
+        discard_preloaded();
         gpio_set_level(PIN_DAC_XSMT, 0);
         post_event(PLAYER_EVT_ERROR, request);
     }
@@ -610,18 +676,19 @@ static void pcm_writer_task(void *arg)
         if (off > 0) {
             uint32_t frames = (uint32_t)(off / (2 * sizeof(int32_t)));
             w->played_frames += frames;
+            int64_t now_us = esp_timer_get_time();
             xSemaphoreTake(s_control_lock, portMAX_DELAY);
             if (!interrupted(&w->request) && atomic_load(&s_state) != PLAYER_ERROR) {
                 s_position_ms = (uint32_t)(w->played_frames * 1000 / sr);
+                s_pcm_written_us = now_us;
                 if (!first) atomic_store(&s_state, PLAYER_PLAYING);
             }
             xSemaphoreGive(s_control_lock);
             if (!first) {
                 first = true;
-                w->speed_t0_us = esp_timer_get_time();
+                w->speed_t0_us = now_us;
                 w->speed_frames0 = w->played_frames;
             }
-            int64_t now_us = esp_timer_get_time();
             if (now_us - w->speed_t0_us >= 5000000) {
                 uint64_t df = w->played_frames - w->speed_frames0;
                 int64_t dw = now_us - w->speed_t0_us;
@@ -648,8 +715,15 @@ static void free_session(stream_session_t *s, bool wait)
 {
     atomic_store(&s->abort, true);
     while (wait && !atomic_load(&s->done)) vTaskDelay(pdMS_TO_TICKS(10));
-    ring_destroy(&s->ring);
-    heap_caps_free(s);
+    release_stream(s);
+}
+
+/* The reader releases its own reference at EOF or after cancellation. */
+static void discard_preloaded(void)
+{
+    if (!s_preloaded.stream) return;
+    free_session(s_preloaded.stream, false);
+    s_preloaded = (preloaded_track_t){0};
 }
 
 static size_t prebuffer_for_bitrate(uint64_t bits_per_sec, size_t min, unsigned seconds)
@@ -660,16 +734,19 @@ static size_t prebuffer_for_bitrate(uint64_t bits_per_sec, size_t min, unsigned 
     return bytes;
 }
 
-static stream_session_t *start_stream(const player_cmd_t *cmd, const char *url)
+static stream_session_t *start_stream(const player_cmd_t *cmd, const char *url, int64_t preload_until_us)
 {
     stream_session_t *s = heap_caps_calloc(1, sizeof(*s), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (!s) {
-        set_error_state(cmd->request, "内存不足");
+        if (!preload_until_us) set_error_state(cmd->request, "内存不足");
         return NULL;
     }
     s->request = cmd->request;
+    s->preload_until_us = preload_until_us;
     atomic_init(&s->done, false);
     atomic_init(&s->abort, false);
+    atomic_init(&s->preload_state, PRELOAD_FILLING);
+    atomic_init(&s->refs, 2); /* controller/decoder and reader task */
     s->local = cmd->local;
     if (cmd->local) {
         snprintf(s->path, sizeof(s->path), "%s", cmd->path);
@@ -679,31 +756,95 @@ static stream_session_t *start_stream(const player_cmd_t *cmd, const char *url)
 
     if (!ring_init(&s->ring, AUDIO_RING_SIZE)) {
         heap_caps_free(s);
-        set_error_state(cmd->request, "缓冲内存不足");
+        if (!preload_until_us) set_error_state(cmd->request, "缓冲内存不足");
         return NULL;
     }
 
     if (xTaskCreatePinnedToCore(stream_task, "audio_stream", 6144, s, 7, NULL, 0) != pdPASS) {
+        release_stream(s);
         free_session(s, false);
-        set_error_state(cmd->request, "音频读取任务创建失败");
+        if (!preload_until_us) set_error_state(cmd->request, "音频读取任务创建失败");
         return NULL;
     }
     return s;
 }
 
+static int quality_for_url(const ne_song_url_t *url, int requested)
+{
+    for (int q = QUALITY_STANDARD; q < requested; q++) {
+        if (strcmp(url->level, config_quality_level(q)) == 0) return q;
+    }
+    return requested;
+}
+
+static size_t online_prebuffer(const ne_song_url_t *url)
+{
+    return url->bitrate > 0 ? prebuffer_for_bitrate(url->bitrate, 64 * 1024, 2) : AUDIO_PREBUFFER_BYTES;
+}
+
+static bool wait_for_stream(uint32_t request, stream_session_t *s, size_t prebuffer,
+                            int quality, char *error, size_t error_size)
+{
+    publish_state(request, PLAYER_BUFFERING);
+    int64_t timeout = quality > QUALITY_STANDARD ? 5500000 : 20000000;
+    int64_t deadline = esp_timer_get_time() + timeout;
+    while (!interrupted(&request) && !stream_stopped(s) && !atomic_load(&s->done) &&
+           ring_used(&s->ring) < prebuffer && esp_timer_get_time() < deadline) {
+        vTaskDelay(pdMS_TO_TICKS(10));
+    }
+    bool done = atomic_load(&s->done);
+    size_t buffered = ring_used(&s->ring);
+    if (!interrupted(&request) && !stream_stopped(s) &&
+        ((done && !s->error[0] && buffered) || (!done && buffered >= prebuffer))) {
+        return true;
+    }
+    snprintf(error, error_size, "%s", done ? (s->error[0] ? s->error : "无音频数据") : "音频缓冲超时");
+    return false;
+}
+
+static preloaded_track_t take_preloaded(uint32_t request)
+{
+    preloaded_track_t next = {0};
+    xSemaphoreTake(s_control_lock, portMAX_DELAY);
+    if (s_preloaded.request == request && s_preloaded.stream) {
+        next = s_preloaded;
+        s_preloaded = (preloaded_track_t){0};
+    }
+    xSemaphoreGive(s_control_lock);
+    return next;
+}
+
 static stream_session_t *prepare_stream(player_cmd_t *cmd, char *src_type, size_t type_size)
 {
     char error[96] = "当前歌曲暂无可用音质";
+    size_t local_prebuffer = AUDIO_PREBUFFER_BYTES;
+    if (cmd->local) {
+        const char *ext = strrchr(cmd->path, '.');
+        snprintf(src_type, type_size, "%s", ext ? ext + 1 : "");
+        uint64_t bitrate = (uint64_t)cmd->sample_rate * cmd->channels * cmd->bits;
+        local_prebuffer = prebuffer_for_bitrate(bitrate / 2, AUDIO_PREBUFFER_BYTES, 1);
+    }
+    preloaded_track_t next = take_preloaded(cmd->request);
+    if (next.stream) {
+        size_t ready = ring_used(&next.stream->ring);
+        if (!cmd->local) snprintf(src_type, type_size, "%s", next.type);
+        if (wait_for_stream(cmd->request, next.stream, cmd->local ? local_prebuffer : next.prebuffer,
+                            next.actual_quality, error, sizeof(error))) {
+            ESP_LOGI(TAG, "using preloaded %s stream (%u bytes ready at handoff)",
+                     cmd->local ? "local" : "online", (unsigned)ready);
+            return next.stream;
+        }
+        free_session(next.stream, true);
+    }
     int quality = cmd->local ? QUALITY_STANDARD : cmd->quality;
     for (; quality >= QUALITY_STANDARD && !interrupted(&cmd->request); quality--) {
-        size_t prebuffer = AUDIO_PREBUFFER_BYTES;
+        size_t prebuffer = local_prebuffer;
         ne_song_url_t su;
-        if (cmd->local) {
-            const char *ext = strrchr(cmd->path, '.');
-            snprintf(src_type, type_size, "%s", ext ? ext + 1 : "");
-            uint64_t bitrate = (uint64_t)cmd->sample_rate * cmd->channels * cmd->bits;
-            prebuffer = prebuffer_for_bitrate(bitrate / 2, AUDIO_PREBUFFER_BYTES, 1);
-        } else {
+        if (!cmd->local) {
+            if (!wifi_manager_connected()) {
+                snprintf(error, sizeof(error), "网络已断开");
+                break;
+            }
             publish_state(cmd->request, PLAYER_LOADING);
             esp_err_t err = ne_request_song_url(cmd->song_id, quality, &su, interrupted, &cmd->request);
             if (err != ESP_OK) {
@@ -711,38 +852,17 @@ static stream_session_t *prepare_stream(player_cmd_t *cmd, char *src_type, size_
                 continue;
             }
             snprintf(src_type, type_size, "%s", su.type);
-            if (su.bitrate > 0) prebuffer = prebuffer_for_bitrate(su.bitrate, 64 * 1024, 2);
+            prebuffer = online_prebuffer(&su);
             /* The service can return a lower quality itself. If this CDN
              * stream fails, avoid requesting the very same quality again. */
-            for (int q = QUALITY_STANDARD; q < quality; q++) {
-                if (strcmp(su.level, config_quality_level(q)) == 0) {
-                    quality = q;
-                    break;
-                }
-            }
+            quality = quality_for_url(&su, quality);
         }
         if (interrupted(&cmd->request)) return NULL;
-        stream_session_t *s = start_stream(cmd, cmd->local ? NULL : su.url);
+        stream_session_t *s = start_stream(cmd, cmd->local ? NULL : su.url, 0);
         if (!s) return NULL;
-        publish_state(cmd->request, PLAYER_BUFFERING);
-
         /* Give higher qualities a bounded startup buffer window. If the
          * connection cannot fill it, try the next permitted quality. */
-        int64_t timeout = quality > QUALITY_STANDARD ? 5500000 : 20000000;
-        int64_t deadline = esp_timer_get_time() + timeout;
-        while (!stream_stopped(s) && !atomic_load(&s->done) &&
-               ring_used(&s->ring) < prebuffer && esp_timer_get_time() < deadline) {
-            vTaskDelay(pdMS_TO_TICKS(10));
-        }
-        bool done = atomic_load(&s->done);
-        size_t buffered = ring_used(&s->ring);
-        if (!stream_stopped(s) && ((done && !s->error[0] && buffered) ||
-                                   (!done && buffered >= prebuffer))) return s;
-        if (done) {
-            snprintf(error, sizeof(error), "%s", s->error[0] ? s->error : "无音频数据");
-        } else {
-            snprintf(error, sizeof(error), "音频缓冲超时");
-        }
+        if (wait_for_stream(cmd->request, s, prebuffer, quality, error, sizeof(error))) return s;
         free_session(s, true);
         if (!cmd->local && !interrupted(&cmd->request))
             ESP_LOGW(TAG, "%s: %s", config_quality_level(quality), error);
@@ -829,6 +949,8 @@ static void handle_play(player_cmd_t *cmd)
     }
 
     bool decode_failed = false;
+    bool buffered_tail = false;
+    bool had_headroom = false;
     int64_t yielded_at = esp_timer_get_time();
     int64_t input_wait_us = 0;
     while (!interrupted(&cmd->request)) {
@@ -848,10 +970,20 @@ static void handle_play(player_cmd_t *cmd)
         }
 
         bool eof = atomic_load(&s->done);
+        if (eof && !buffered_tail && !s->error[0] && !atomic_load(&s->abort)) {
+            buffered_tail = true;
+            atomic_store(&s_buffered_tail_request, cmd->request);
+        }
+        bool headroom = buffered_tail || ring_used(&s->ring) >= s->ring.cap / 2;
+        if (headroom != had_headroom) {
+            atomic_store(&s_preload_headroom_request, headroom ? cmd->request : 0);
+            had_headroom = headroom;
+        }
         if (in_used >= in_len) {
             in_len = ring_read(&s->ring, inbuf, IN_CAP);
             in_used = 0;
             if (in_len == 0 && !eof) {
+                if (!cmd->local) note_network_input_wait(cmd->request);
                 int64_t waiting = esp_timer_get_time();
                 vTaskDelay(pdMS_TO_TICKS(10));
                 input_wait_us += esp_timer_get_time() - waiting;
@@ -975,6 +1107,7 @@ static void handle_play(player_cmd_t *cmd)
                 memmove(inbuf, inbuf + in_used, remaining);
                 in_used = 0;
                 in_len = remaining + ring_read(&s->ring, inbuf + remaining, IN_CAP - remaining);
+                if (in_len == remaining && !eof && !cmd->local) note_network_input_wait(cmd->request);
                 if (in_len == remaining && (eof || remaining == IN_CAP)) {
                     set_error_state(cmd->request, "音频帧不完整或无法解码");
                     decode_failed = true;
@@ -1041,6 +1174,7 @@ void player_init(QueueHandle_t event_queue)
 
     i2s_chan_config_t chan_cfg = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_0, I2S_ROLE_MASTER);
     chan_cfg.auto_clear = true;
+    s_dma_frames = chan_cfg.dma_desc_num * chan_cfg.dma_frame_num;
     ESP_ERROR_CHECK(i2s_new_channel(&chan_cfg, &s_tx, NULL));
     i2s_std_config_t std_cfg = {
         .clk_cfg = I2S_STD_CLK_DEFAULT_CONFIG(44100),
@@ -1083,19 +1217,102 @@ void player_init(QueueHandle_t event_queue)
     ESP_ERROR_CHECK(xTaskCreatePinnedToCore(player_task, "audio_player", 14336, NULL, 12, NULL, 1)
                     == pdPASS ? ESP_OK : ESP_ERR_NO_MEM);
     ESP_LOGI(TAG, "I2S ready (MCLK=%d BCLK=%d LRCK=%d DIN=%d, XSMT=%d)",
-             PIN_I2S_MCLK, PIN_I2S_BCLK, PIN_I2S_LRCK, PIN_I2S_DOUT, PIN_DAC_XSMT);
+              PIN_I2S_MCLK, PIN_I2S_BCLK, PIN_I2S_LRCK, PIN_I2S_DOUT, PIN_DAC_XSMT);
+}
+
+bool player_can_preload_next(uint32_t request)
+{
+    return request != 0 && request == atomic_load(&s_buffered_tail_request) &&
+           !interrupted(&request) && player_get_state() == PLAYER_PLAYING;
+}
+
+bool player_has_preload_headroom(uint32_t request)
+{
+    return request != 0 && request == atomic_load(&s_preload_headroom_request) &&
+           !interrupted(&request) && player_get_state() == PLAYER_PLAYING;
+}
+
+static void preload_stream(const player_cmd_t *plan, const ne_song_url_t *url, uint32_t generation)
+{
+    xSemaphoreTake(s_control_lock, portMAX_DELAY);
+    uint32_t current_generation = plan->local ? sd_card_mount_generation() : config_cookie_generation();
+    if (!s_preloaded.stream && generation == current_generation && player_can_preload_next(plan->request)) {
+        stream_session_t *s = start_stream(plan, url ? url->url : NULL,
+                                            esp_timer_get_time() + PRELOAD_TTL_US);
+        if (s) {
+            s_preloaded = (preloaded_track_t){
+                .stream = s, .request = plan->request, .generation = generation,
+                .song_id = plan->song_id, .quality = plan->quality,
+                .actual_quality = url ? quality_for_url(url, plan->quality) : QUALITY_STANDARD,
+                .prebuffer = url ? online_prebuffer(url) : 0,
+            };
+            if (url) snprintf(s_preloaded.type, sizeof(s_preloaded.type), "%s", url->type);
+            ESP_LOGI(TAG, "preloading next %s stream", plan->local ? "local" : "online");
+        }
+    }
+    xSemaphoreGive(s_control_lock);
+}
+
+typedef struct {
+    uint32_t request;
+    uint32_t cookie_generation;
+} preload_request_t;
+
+static bool preload_canceled(void *arg)
+{
+    const preload_request_t *job = arg;
+    return job->cookie_generation != config_cookie_generation() || !player_can_preload_next(job->request);
+}
+
+void player_preload_song(int64_t song_id, int quality, uint32_t request, uint32_t cookie_generation)
+{
+    preload_request_t job = {.request = request, .cookie_generation = cookie_generation};
+    if (song_id <= 0 || quality < QUALITY_STANDARD || quality >= QUALITY_COUNT || preload_canceled(&job)) return;
+    ne_song_url_t url;
+    if (ne_request_song_url(song_id, quality, &url, preload_canceled, &job) != ESP_OK) return;
+    player_cmd_t plan = {.song_id = song_id, .request = request, .quality = quality};
+    preload_stream(&plan, &url, cookie_generation);
+}
+
+void player_preload_file(const char *path, uint32_t request)
+{
+    if (!path || !path[0] || !sd_card_is_mounted() || !player_can_preload_next(request)) return;
+    player_cmd_t plan = {.local = true, .request = request};
+    snprintf(plan.path, sizeof(plan.path), "%s", path);
+    preload_stream(&plan, NULL, sd_card_mount_generation());
+}
+
+static bool adopt_preloaded(const player_cmd_t *cmd)
+{
+    stream_session_t *s = s_preloaded.stream;
+    if (!s || cmd->type != CMD_PLAY || s_preloaded.request != atomic_load(&s_request_id) ||
+        s->local != cmd->local || stream_stopped(s)) return false;
+    if (cmd->local) {
+        if (s_preloaded.generation != sd_card_mount_generation() || strcmp(cmd->path, s->path) != 0) return false;
+    } else if (s_preloaded.generation != config_cookie_generation() ||
+               s_preloaded.song_id != cmd->song_id || s_preloaded.quality != cmd->quality) {
+        return false;
+    }
+    int state = PRELOAD_FILLING;
+    return atomic_compare_exchange_strong(&s->preload_state, &state, PRELOAD_ADOPTED);
 }
 
 /* Call with the control lock held. Only the latest request is actionable. */
 static uint32_t submit(player_cmd_t *cmd)
 {
+    /* Transfer the reader before invalidating the outgoing playback request. */
+    bool reuse = adopt_preloaded(cmd);
+    if (!reuse) discard_preloaded();
     cmd->request = atomic_fetch_add(&s_request_id, 1) + 1;
+    if (reuse) s_preloaded.request = cmd->request;
     gpio_set_level(PIN_DAC_XSMT, 0);
     atomic_store(&s_paused, false);
     if (cmd->type == CMD_PLAY) {
         s_last_play = *cmd;
         s_error[0] = 0;
         s_position_ms = 0;
+        s_pcm_written_us = 0;
+        s_audible_position_ms = 0;
         s_duration_ms = cmd->duration_ms;
         s_sample_rate = cmd->sample_rate;
         s_bits_per_sample = cmd->bits;
@@ -1158,17 +1375,23 @@ static bool is_active(player_state_t state)
     return state == PLAYER_LOADING || state == PLAYER_BUFFERING || state == PLAYER_PLAYING;
 }
 
-bool player_abort(void)
+bool player_abort_blocked(void)
 {
     if (!s_control_lock) return false;
     xSemaphoreTake(s_control_lock, portMAX_DELAY);
-    bool active = is_active(atomic_load(&s_state));
-    if (active) {
+    player_state_t state = atomic_load(&s_state);
+    bool startup = state == PLAYER_LOADING || (state == PLAYER_BUFFERING && s_position_ms == 0);
+    bool stalled = state == PLAYER_BUFFERING && s_buffering_for_network &&
+                   esp_timer_get_time() - s_buffering_since_us >= NETWORK_STALL_US;
+    /* A lost Wi-Fi link is a playback failure for network streams. */
+    bool blocked = (startup || stalled) && !atomic_load(&s_paused) &&
+                   (s_last_play.local || wifi_manager_connected());
+    if (blocked) {
         player_cmd_t cmd = {.type = CMD_ABORT};
         submit(&cmd);
     }
     xSemaphoreGive(s_control_lock);
-    return active;
+    return blocked;
 }
 
 uint32_t player_toggle_pause(void)
@@ -1180,7 +1403,9 @@ uint32_t player_toggle_pause(void)
     if (state == PLAYER_PAUSED) {
         request = submit(&s_last_play);
     } else if (is_active(state)) {
-        atomic_store(&s_paused, !atomic_load(&s_paused));
+        bool paused = !atomic_load(&s_paused);
+        atomic_store(&s_paused, paused);
+        if (paused) discard_preloaded();
     }
     xSemaphoreGive(s_control_lock);
     return request;
@@ -1201,6 +1426,28 @@ player_state_t player_get_state(void)
 }
 uint32_t player_get_request_id(void) { return atomic_load(&s_request_id); }
 uint32_t player_get_position_ms(void) { return s_position_ms; }
+
+uint32_t player_get_audible_position_ms(void)
+{
+    if (!s_control_lock) return 0;
+    xSemaphoreTake(s_control_lock, portMAX_DELAY);
+    uint32_t pos = s_position_ms;
+    if (s_pcm_written_us && s_sample_rate) {
+        /* Estimate the queued DMA tail. It drains after a pause or underrun,
+         * but the lyric clock must never advance beyond the submitted PCM. */
+        int64_t dma_us = (int64_t)s_dma_frames * 1000000 / s_sample_rate;
+        int64_t pending_us = dma_us - (esp_timer_get_time() - s_pcm_written_us);
+        if (pending_us > 0) {
+            uint32_t pending_ms = (uint32_t)((pending_us + 999) / 1000);
+            pos = pos > pending_ms ? pos - pending_ms : 0;
+        }
+    }
+    if (pos > s_audible_position_ms) s_audible_position_ms = pos;
+    pos = s_audible_position_ms;
+    xSemaphoreGive(s_control_lock);
+    return pos;
+}
+
 uint32_t player_get_duration_ms(void) { return s_duration_ms; }
 uint32_t player_get_sample_rate(void) { return s_sample_rate; }
 int player_get_bits_per_sample(void) { return s_bits_per_sample; }

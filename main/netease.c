@@ -86,14 +86,17 @@ static int64_t jid(cJSON *o, const char *key)
 }
 
 static cJSON *get_json_cookie(const char *url, const char *body, const char *ctype,
-                             size_t max, const char *cookie)
+                              size_t max, const char *cookie,
+                              http_cancel_cb_t cancel, void *cancel_user)
 {
     http_response_t r;
-    esp_err_t err = http_request(url, body, ctype, cookie, &r, max);
+    esp_err_t err = http_request_cancelable(url, body, ctype, cookie, &r, max, cancel, cancel_user);
     if (err != ESP_OK || r.status != 200) {
-        char msg[96];
-        snprintf(msg, sizeof(msg), "网络错误 (HTTP %d)", r.status);
-        set_error(msg);
+        if (!cancel || !cancel(cancel_user)) {
+            char msg[96];
+            snprintf(msg, sizeof(msg), "网络错误 (HTTP %d)", r.status);
+            set_error(msg);
+        }
         http_response_free(&r);
         return NULL;
     }
@@ -121,7 +124,7 @@ static cJSON *get_json(const char *url, const char *body, const char *ctype, siz
 {
     char cookie[COOKIE_MAX_LEN];
     config_get_cookie(cookie, sizeof(cookie));
-    return get_json_cookie(url, body, ctype, max, cookie);
+    return get_json_cookie(url, body, ctype, max, cookie, NULL, NULL);
 }
 
 static void parse_artists(cJSON *song, char *out, size_t cap)
@@ -189,7 +192,7 @@ static esp_err_t fetch_account_impl(const char *cookie, ne_account_t *out)
     if (!out) return ESP_ERR_INVALID_ARG;
     memset(out, 0, sizeof(*out));
     cJSON *root = get_json_cookie("https://music.163.com/api/nuser/account/get",
-                                  NULL, NULL, 131072, cookie);
+                                   NULL, NULL, 131072, cookie, NULL, NULL);
     if (!root) return ESP_FAIL;
     cJSON *profile = cJSON_GetObjectItem(root, "profile");
     if (!profile) {
@@ -233,7 +236,7 @@ esp_err_t ne_fetch_vip_info(int64_t uid, const char *cookie, ne_vip_info_t *out)
     snprintf(url, sizeof(url),
              "https://music.163.com/api/music-vip-membership/client/vip/info?userId=%lld",
              (long long)uid);
-    cJSON *root = get_json_cookie(url, NULL, NULL, 65536, cookie);
+    cJSON *root = get_json_cookie(url, NULL, NULL, 65536, cookie, NULL, NULL);
     if (!root) return ESP_FAIL;
     cJSON *data = cJSON_GetObjectItem(root, "data");
     if (!data) {
@@ -479,7 +482,8 @@ static char *dup_clean(cJSON *obj, const char *key)
     return p;
 }
 
-esp_err_t ne_fetch_lyric(int64_t song_id, ne_lyric_t *out)
+esp_err_t ne_fetch_lyric_cancelable(int64_t song_id, ne_lyric_t *out,
+                                  http_cancel_cb_t cancel, void *cancel_user)
 {
     if (!out) return ESP_ERR_INVALID_ARG;
     memset(out, 0, sizeof(*out));
@@ -487,12 +491,19 @@ esp_err_t ne_fetch_lyric(int64_t song_id, ne_lyric_t *out)
     snprintf(url, sizeof(url),
              "https://music.163.com/api/song/lyric?id=%lld&lv=-1&kv=-1&tv=0&yv=1",
              (long long)song_id);
-    cJSON *root = get_json(url, NULL, NULL, LYRIC_MAX_LEN);
+    char cookie[COOKIE_MAX_LEN];
+    config_get_cookie(cookie, sizeof(cookie));
+    cJSON *root = get_json_cookie(url, NULL, NULL, LYRIC_MAX_LEN, cookie, cancel, cancel_user);
     if (!root) return ESP_FAIL;
     out->lrc = dup_clean(cJSON_GetObjectItem(root, "lrc"), "lyric");
     out->yrc = dup_clean(cJSON_GetObjectItem(root, "yrc"), "lyric");
     cJSON_Delete(root);
     return out->lrc || out->yrc ? ESP_OK : ESP_ERR_NOT_FOUND;
+}
+
+esp_err_t ne_fetch_lyric(int64_t song_id, ne_lyric_t *out)
+{
+    return ne_fetch_lyric_cancelable(song_id, out, NULL, NULL);
 }
 
 void ne_lyric_free(ne_lyric_t *lyric)

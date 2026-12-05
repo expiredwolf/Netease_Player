@@ -17,6 +17,7 @@
 #include "esp_heap_caps.h"
 #include "draw/lv_image_decoder_private.h"
 #include "misc/cache/instance/lv_image_header_cache.h"
+#include "misc/lv_text_private.h"
 #include "lvgl.h"
 #include "qrcodegen.h"
 #include <stdio.h>
@@ -90,16 +91,17 @@ static lv_obj_t *s_now_artist;
 static lv_obj_t *s_now_quality;
 static lv_obj_t *s_now_state;
 static lv_obj_t *s_now_lyric;
-static char s_now_lyric_text[LYRIC_LINE_MAX];
-static bool s_now_lyric_single_line;
+static lv_timer_t *s_now_lyric_timer;
+static uint32_t s_now_lyric_request;
+static bool s_now_lyric_timed;
+static bool s_now_lyric_follow;
 static lv_obj_t *s_now_transport;
 static lv_obj_t *s_now_bar;
 static lv_obj_t *s_now_pos;
 static lv_obj_t *s_now_dur;
 static lv_image_dsc_t s_now_bg_dsc;
-static uint16_t *s_now_bg_data;
 static lv_image_dsc_t s_now_art_dsc;
-static uint16_t *s_now_art_data;
+static uint16_t *s_now_cover_pixels;
 static lv_color_t s_now_accent;
 static int s_now_play_state;
 static char s_now_key[1024];
@@ -201,6 +203,10 @@ static void make_header(void)
 
 static void clear_body(void)
 {
+    if (s_now_lyric_timer) {
+        lv_timer_delete(s_now_lyric_timer);
+        s_now_lyric_timer = NULL;
+    }
     if (s_body) {
         lv_obj_delete(s_body);
         s_body = NULL;
@@ -219,23 +225,19 @@ static void clear_body(void)
     s_now_quality = NULL;
     s_now_state = NULL;
     s_now_lyric = NULL;
-    s_now_lyric_text[0] = 0;
-    s_now_lyric_single_line = false;
+    s_now_lyric_timed = false;
+    s_now_lyric_follow = false;
     s_now_transport = NULL;
     s_now_bar = NULL;
     s_now_pos = NULL;
     s_now_dur = NULL;
     s_now_key[0] = 0;
     s_now_play_state = -1;
-    if (s_now_bg_data) {
+    if (s_now_cover_pixels) {
         lv_image_cache_drop(&s_now_bg_dsc);
-        heap_caps_free(s_now_bg_data);
-        s_now_bg_data = NULL;
-    }
-    if (s_now_art_data) {
         lv_image_cache_drop(&s_now_art_dsc);
-        heap_caps_free(s_now_art_data);
-        s_now_art_data = NULL;
+        heap_caps_free(s_now_cover_pixels);
+        s_now_cover_pixels = NULL;
     }
     memset(&s_now_bg_dsc, 0, sizeof(s_now_bg_dsc));
     memset(&s_now_art_dsc, 0, sizeof(s_now_art_dsc));
@@ -542,9 +544,12 @@ static void render_local(const app_state_t *a)
 #define NOW_BG_SIZE   LCD_H_RES
 #define NOW_BG_SMALL  20
 #define NOW_ART_SIZE  84
+#define NOW_BG_PIXELS (NOW_BG_SIZE * NOW_BG_SIZE)
+#define NOW_COVER_BYTES ((NOW_BG_PIXELS + NOW_ART_SIZE * NOW_ART_SIZE) * sizeof(uint16_t))
 #define NOW_LYRIC_WIDTH 198
 #define NOW_LYRIC_HEIGHT 65
 #define NOW_LYRIC_PAD_Y 2
+#define NOW_LYRIC_REFRESH_MS 20
 static uint8_t s_bg_small[NOW_BG_SMALL * NOW_BG_SMALL * 3];
 static uint8_t s_bg_tmp[NOW_BG_SMALL * NOW_BG_SMALL * 3];
 static char s_now_new_key[1024];
@@ -675,16 +680,51 @@ static void blur_small(uint8_t *img, uint8_t *tmp)
     }
 }
 
-/* Box-downsample, gaussian-blur the tiny image, then bilinear-upsample.
- * All heavy buffers are in PSRAM / static BSS, never on the caller stack. */
-static bool build_now_background(const cover_image_t *cover)
+static void render_cover_thumbnail(const uint8_t *rgb, int w, int h, uint16_t *art)
 {
+    /* Center-crop and area-average to preserve the cover's aspect ratio. */
+    int side = w < h ? w : h;
+    int ox = (w - side) / 2;
+    int oy = (h - side) / 2;
+    for (int y = 0; y < NOW_ART_SIZE; y++) {
+        int sy0 = oy + y * side / NOW_ART_SIZE;
+        int sy1 = LV_MAX(sy0 + 1, oy + (y + 1) * side / NOW_ART_SIZE);
+        for (int x = 0; x < NOW_ART_SIZE; x++) {
+            int sx0 = ox + x * side / NOW_ART_SIZE;
+            int sx1 = LV_MAX(sx0 + 1, ox + (x + 1) * side / NOW_ART_SIZE);
+            uint32_t sr = 0, sg = 0, sb = 0;
+            for (int yy = sy0; yy < sy1; yy++) {
+                const uint8_t *row = rgb + (size_t)yy * w * 3;
+                for (int xx = sx0; xx < sx1; xx++) {
+                    sr += row[xx * 3];
+                    sg += row[xx * 3 + 1];
+                    sb += row[xx * 3 + 2];
+                }
+            }
+            int n = (sy1 - sy0) * (sx1 - sx0);
+            art[(size_t)y * NOW_ART_SIZE + x] = lv_color_to_u16(lv_color_make(sr / n, sg / n, sb / n));
+        }
+    }
+}
+
+/* Called by the metadata worker. Prepare both images before the UI needs them. */
+bool ui_prepare_cover(cover_image_t *cover, http_cancel_cb_t cancel, void *cancel_user)
+{
+    if (!cover->data || (cancel && cancel(cancel_user))) return false;
     uint8_t *png_rgb = NULL;
     const uint8_t *rgb = cover->data;
     int w = cover->width, h = cover->height;
     if (!w) {
-        if (!decode_png_rgb(cover->data, cover->len, &png_rgb, &w, &h)) return false;
+        if (!display_lvgl_lock(100)) return false;
+        bool decoded = decode_png_rgb(cover->data, cover->len, &png_rgb, &w, &h);
+        display_lvgl_unlock();
+        if (!decoded) return false;
         rgb = png_rgb;
+    }
+    uint16_t *out = heap_caps_malloc(NOW_COVER_BYTES, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!out) {
+        heap_caps_free(png_rgb);
+        return false;
     }
 
     uint8_t *small = s_bg_small;
@@ -722,52 +762,7 @@ static bool build_now_background(const cover_image_t *cover)
             }
         }
     }
-    uint16_t *art = heap_caps_malloc((size_t)NOW_ART_SIZE * NOW_ART_SIZE * 2,
-                                     MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (art) {
-        /* Center-crop to a square, then area-average each destination pixel
-         * instead of point-sampling.  This avoids aliasing/moire and the
-         * geometric stretch that made covers look distorted. */
-        int side = w < h ? w : h;
-        int ox = (w - side) / 2;
-        int oy = (h - side) / 2;
-        for (int y = 0; y < NOW_ART_SIZE; y++) {
-            int sy0 = oy + y * side / NOW_ART_SIZE;
-            int sy1 = oy + (y + 1) * side / NOW_ART_SIZE;
-            if (sy1 <= sy0) sy1 = sy0 + 1;
-            if (sy1 > oy + side) sy1 = oy + side;
-            for (int x = 0; x < NOW_ART_SIZE; x++) {
-                int sx0 = ox + x * side / NOW_ART_SIZE;
-                int sx1 = ox + (x + 1) * side / NOW_ART_SIZE;
-                if (sx1 <= sx0) sx1 = sx0 + 1;
-                if (sx1 > ox + side) sx1 = ox + side;
-                uint32_t sr = 0, sg = 0, sb = 0;
-                for (int yy = sy0; yy < sy1; yy++) {
-                    const uint8_t *row = rgb + (size_t)yy * w * 3;
-                    for (int xx = sx0; xx < sx1; xx++) {
-                        sr += row[xx * 3];
-                        sg += row[xx * 3 + 1];
-                        sb += row[xx * 3 + 2];
-                    }
-                }
-                int n = (sy1 - sy0) * (sx1 - sx0);
-                int r = (int)(sr / n);
-                int g = (int)(sg / n);
-                int b = (int)(sb / n);
-                art[(size_t)y * NOW_ART_SIZE + x] =
-                    lv_color_to_u16(lv_color_make(clamp_u8(r), clamp_u8(g), clamp_u8(b)));
-            }
-        }
-        s_now_art_dsc.header.magic = LV_IMAGE_HEADER_MAGIC;
-        s_now_art_dsc.header.cf = LV_COLOR_FORMAT_RGB565;
-        s_now_art_dsc.header.flags = 0;
-        s_now_art_dsc.header.w = NOW_ART_SIZE;
-        s_now_art_dsc.header.h = NOW_ART_SIZE;
-        s_now_art_dsc.header.stride = NOW_ART_SIZE * 2;
-        s_now_art_dsc.data_size = (uint32_t)NOW_ART_SIZE * NOW_ART_SIZE * 2;
-        s_now_art_dsc.data = (const uint8_t *)art;
-        s_now_art_data = art;
-    }
+    render_cover_thumbnail(rgb, w, h, out + NOW_BG_PIXELS);
     heap_caps_free(png_rgb);
 
     blur_small(small, s_bg_tmp);
@@ -780,12 +775,12 @@ static bool build_now_background(const cover_image_t *cover)
         br = br * 210 / mx; bg = bg * 210 / mx; bb = bb * 210 / mx;
     }
     br = clamp_u8(br); bg = clamp_u8(bg); bb = clamp_u8(bb);
-    s_now_accent = lv_color_mix(lv_color_make(br, bg, bb), C_ACCENT2, 128);
 
-    uint16_t *out = heap_caps_malloc((size_t)NOW_BG_SIZE * NOW_BG_SIZE * 2,
-                                     MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (!out) return false;
     for (int y = 0; y < NOW_BG_SIZE; y++) {
+        if (y % 16 == 0 && cancel && cancel(cancel_user)) {
+            heap_caps_free(out);
+            return false;
+        }
         int sy = y * (NOW_BG_SMALL - 1) / (NOW_BG_SIZE - 1);
         int sy2 = sy + 1 < NOW_BG_SMALL ? sy + 1 : sy;
         int fy = (y * (NOW_BG_SMALL - 1) * 256 / (NOW_BG_SIZE - 1)) & 255;
@@ -812,17 +807,37 @@ static bool build_now_background(const cover_image_t *cover)
         }
     }
 
-    s_now_bg_dsc.header.magic = LV_IMAGE_HEADER_MAGIC;
-    s_now_bg_dsc.header.cf = LV_COLOR_FORMAT_RGB565;
-    s_now_bg_dsc.header.flags = 0;
-    s_now_bg_dsc.header.w = NOW_BG_SIZE;
-    s_now_bg_dsc.header.h = NOW_BG_SIZE;
-    s_now_bg_dsc.header.stride = NOW_BG_SIZE * 2;
-    s_now_bg_dsc.data_size = (uint32_t)NOW_BG_SIZE * NOW_BG_SIZE * 2;
-    s_now_bg_dsc.data = (const uint8_t *)out;
-    s_now_bg_data = out;
+    heap_caps_free(cover->data);
+    *cover = (cover_image_t){
+        .data = (uint8_t *)out, .len = NOW_COVER_BYTES, .prepared = true,
+        .accent = ((uint32_t)br << 16) | ((uint32_t)bg << 8) | (uint32_t)bb,
+    };
     ESP_LOGI(TAG, "cover backdrop %dx%d accent #%02x%02x%02x", w, h,
              br, bg, bb);
+    return true;
+}
+
+static lv_image_dsc_t cover_sprite(const uint16_t *pixels, uint32_t size)
+{
+    return (lv_image_dsc_t){
+        .header = {
+            .magic = LV_IMAGE_HEADER_MAGIC, .cf = LV_COLOR_FORMAT_RGB565,
+            .w = size, .h = size, .stride = size * sizeof(*pixels),
+        },
+        .data_size = size * size * sizeof(*pixels), .data = (const uint8_t *)pixels,
+    };
+}
+
+static bool attach_now_cover(const cover_image_t *cover)
+{
+    if (!cover || !cover->prepared || cover->len != NOW_COVER_BYTES) return false;
+    /* LVGL owns this copy until the view closes, independently of cache swaps. */
+    s_now_cover_pixels = heap_caps_malloc(cover->len, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!s_now_cover_pixels) return false;
+    memcpy(s_now_cover_pixels, cover->data, cover->len);
+    s_now_bg_dsc = cover_sprite(s_now_cover_pixels, NOW_BG_SIZE);
+    s_now_art_dsc = cover_sprite(s_now_cover_pixels + NOW_BG_PIXELS, NOW_ART_SIZE);
+    s_now_accent = lv_color_mix(lv_color_hex(cover->accent), C_ACCENT2, 128);
     return true;
 }
 
@@ -845,40 +860,71 @@ static void format_play_quality(char *buf, size_t cap)
     }
 }
 
-static void now_update_lyric(const char *text, int word_off, int word_len)
+static bool now_update_lyric(const char *text, lyric_highlight_t word)
 {
-    size_t len = strlen(text);
-    if (strcmp(s_now_lyric_text, text) != 0) {
-        memcpy(s_now_lyric_text, text, len + 1);
-        const lv_font_t *font = lv_obj_get_style_text_font(s_now_lyric, LV_PART_MAIN);
+    const lv_font_t *font = lv_obj_get_style_text_font(s_now_lyric, LV_PART_MAIN);
+    int32_t line_height = lv_font_get_line_height(font);
+    bool text_changed = word.timed != s_now_lyric_timed || strcmp(lv_label_get_text(s_now_lyric), text) != 0;
+    if (text_changed) {
+        s_now_lyric_timed = word.timed;
         int32_t letter_space = lv_obj_get_style_text_letter_space(s_now_lyric, LV_PART_MAIN);
         int32_t line_space = lv_obj_get_style_text_line_space(s_now_lyric, LV_PART_MAIN);
         lv_point_t wrapped;
         lv_text_get_size(&wrapped, text, font, letter_space, line_space,
                          NOW_LYRIC_WIDTH, LV_TEXT_FLAG_NONE);
 
-        int32_t line_height = lv_font_get_line_height(font);
-        bool scroll = wrapped.x > NOW_LYRIC_WIDTH ||
-                      wrapped.y > NOW_LYRIC_HEIGHT - 2 * NOW_LYRIC_PAD_Y;
-        lv_label_long_mode_t mode = scroll ? LV_LABEL_LONG_MODE_SCROLL_CIRCULAR
-                                           : LV_LABEL_LONG_MODE_WRAP;
+        int32_t available = NOW_LYRIC_HEIGHT - 2 * NOW_LYRIC_PAD_Y;
+        s_now_lyric_follow = word.timed && wrapped.y > available;
+        bool marquee = !s_now_lyric_follow && (wrapped.x > NOW_LYRIC_WIDTH || wrapped.y > available);
+        lv_label_long_mode_t mode = marquee ? LV_LABEL_LONG_MODE_SCROLL_CIRCULAR : LV_LABEL_LONG_MODE_WRAP;
         if (lv_label_get_long_mode(s_now_lyric) != mode) lv_label_set_long_mode(s_now_lyric, mode);
-        lv_obj_set_height(s_now_lyric, scroll || !len ? line_height : wrapped.y);
-        s_now_lyric_single_line = !scroll && wrapped.y <= line_height;
-    }
-
-    bool highlight = s_now_lyric_single_line && word_len > 0 &&
-                     word_off >= 0 && (size_t)word_off <= len &&
-                     (size_t)word_len <= len - (size_t)word_off && !strchr(text, '#');
-    if (lv_label_get_recolor(s_now_lyric) != highlight) lv_label_set_recolor(s_now_lyric, highlight);
-    if (highlight) {
-        char marked[LYRIC_LINE_MAX + 10];
-        snprintf(marked, sizeof(marked), "%.*s#86eadb %.*s#%s",
-                 word_off, text, word_len, text + word_off, text + word_off + word_len);
-        set_text(s_now_lyric, marked);
-    } else {
+        int32_t height = marquee || !text[0] ? line_height : wrapped.y;
+        if (s_now_lyric_follow) height = (available / line_height) * line_height;
+        lv_obj_set_height(s_now_lyric, height);
+        if (lv_obj_get_scroll_y(s_now_lyric) != 0) lv_obj_scroll_to_y(s_now_lyric, 0, LV_ANIM_OFF);
         set_text(s_now_lyric, text);
     }
+
+    /* Selection colors glyphs without rewriting the text, so line breaks
+     * and scrolling stay independent of the current word. */
+    uint32_t start = LV_LABEL_TEXT_SELECTION_OFF;
+    uint32_t end = LV_LABEL_TEXT_SELECTION_OFF;
+    if (word.length) {
+        start = lv_text_encoded_get_char_id(text, word.offset);
+        end = lv_text_encoded_get_char_id(text, word.offset + word.length);
+    }
+    bool selection_changed = lv_label_get_text_selection_start(s_now_lyric) != start ||
+                             lv_label_get_text_selection_end(s_now_lyric) != end;
+    if (selection_changed) {
+        lv_label_set_text_selection_start(s_now_lyric, start);
+        lv_label_set_text_selection_end(s_now_lyric, end);
+    }
+    if (s_now_lyric_follow && word.length && (text_changed || selection_changed)) {
+        if (text_changed) lv_obj_update_layout(s_now_lyric);
+        lv_point_t first, last;
+        lv_label_get_letter_pos(s_now_lyric, start, &first);
+        lv_label_get_letter_pos(s_now_lyric, end - 1, &last);
+        int32_t top = lv_obj_get_scroll_y(s_now_lyric);
+        int32_t height = lv_obj_get_content_height(s_now_lyric);
+        int32_t target = top;
+        if (first.y < top) target = first.y;
+        else if (last.y + line_height > top + height)
+            target = LV_MIN(first.y, last.y + line_height - height);
+        if (target != top) lv_obj_scroll_to_y(s_now_lyric, target, LV_ANIM_OFF);
+    }
+    return text_changed || selection_changed;
+}
+
+static void now_lyric_tick(lv_timer_t *timer)
+{
+    (void)timer;
+    uint32_t request = s_now_lyric_request;
+    if (request != player_get_request_id()) return;
+    char text[LYRIC_LINE_MAX];
+    lyric_highlight_t word;
+    lyrics_current(player_get_audible_position_ms(), text, sizeof(text), &word);
+    if (request == player_get_request_id() && now_update_lyric(text, word))
+        lv_timer_ready(lv_display_get_refr_timer(display_get_lvgl()));
 }
 
 static void now_update(const app_state_t *a)
@@ -899,7 +945,7 @@ static void now_update(const app_state_t *a)
         set_text(s_now_transport, ps == PLAYER_PLAYING ? LV_SYMBOL_PAUSE : LV_SYMBOL_PLAY);
     }
 
-    uint32_t pos = t ? player_get_position_ms() : 0;
+    uint32_t pos = t ? player_get_audible_position_ms() : 0;
     uint32_t dur = t ? player_get_duration_ms() : 0;
     if (dur == 0 && t) dur = t->duration_ms;
     int pct = dur ? (int)((uint64_t)pos * 100 / dur) : 0;
@@ -913,13 +959,10 @@ static void now_update(const app_state_t *a)
     set_text(s_now_pos, t1);
     set_text(s_now_dur, t2);
 
-    char now_lrc[LYRIC_LINE_MAX] = "";
-    int woff = 0, wlen = 0;
     if (t) {
-        lyrics_current(pos, now_lrc, sizeof(now_lrc), NULL, 0);
-        lyrics_word_at(pos, &woff, &wlen);
+        s_now_lyric_request = player_get_request_id();
+        if (!s_now_lyric_timer) now_lyric_tick(NULL);
     }
-    now_update_lyric(t ? now_lrc : "选择一首歌曲开始播放", woff, wlen);
 }
 
 static void render_now(const app_state_t *a)
@@ -930,7 +973,7 @@ static void render_now(const app_state_t *a)
 
     s_now_accent = C_ACCENT2;
     const cover_image_t *cover = t ? cover_cache_image() : NULL;
-    if (cover && build_now_background(cover)) {
+    if (attach_now_cover(cover)) {
         lv_obj_t *img = lv_image_create(s_body);
         lv_image_set_src(img, &s_now_bg_dsc);
         lv_obj_t *shade = make_panel(s_body, C_BG, 0, 0, 0, LCD_H_RES, LCD_V_RES);
@@ -945,7 +988,7 @@ static void render_now(const app_state_t *a)
     make_panel(s_body, C_LINE, 0, 10, 26, 220, 1);
     lv_obj_t *art = make_panel(s_body, C_PANEL2, 11, 10, 33, NOW_ART_SIZE, NOW_ART_SIZE);
     lv_obj_set_style_clip_corner(art, true, 0);
-    if (s_now_art_data) {
+    if (s_now_cover_pixels) {
         lv_obj_t *img = lv_image_create(art);
         lv_image_set_src(img, &s_now_art_dsc);
         lv_image_set_antialias(img, false);
@@ -972,11 +1015,14 @@ static void render_now(const app_state_t *a)
 
     lv_obj_t *lyr = make_panel(s_body, C_PANEL, 11, 10, 123, 220, NOW_LYRIC_HEIGHT);
     make_panel(lyr, s_now_accent, 2, 0, 14, 3, 37);
-    s_now_lyric = make_label(lyr, "", C_TEXT, 0, 0, NOW_LYRIC_WIDTH);
+    s_now_lyric = make_label(lyr, t ? "" : "选择一首歌曲开始播放", C_TEXT, 0, 0, NOW_LYRIC_WIDTH);
     lv_obj_center(s_now_lyric);
     lv_label_set_long_mode(s_now_lyric, LV_LABEL_LONG_MODE_WRAP);
     lv_obj_set_style_text_align(s_now_lyric, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_set_style_text_line_space(s_now_lyric, 0, 0);
+    lv_obj_set_style_text_color(s_now_lyric, C_ACCENT2, LV_PART_SELECTED);
+    lv_obj_set_style_bg_color(s_now_lyric, C_PANEL, LV_PART_SELECTED);
+    lv_obj_set_scrollbar_mode(s_now_lyric, LV_SCROLLBAR_MODE_OFF);
 
     s_now_bar = lv_bar_create(s_body);
     lv_obj_set_size(s_now_bar, 220, 5);
@@ -996,7 +1042,9 @@ static void render_now(const app_state_t *a)
     s_now_transport = make_ascii(s_body, LV_SYMBOL_PLAY, C_TEXT, &lv_font_montserrat_16, 107, 205, 26);
     lv_obj_set_style_text_align(s_now_transport, LV_TEXT_ALIGN_CENTER, 0);
     make_ascii(s_body, LV_SYMBOL_NEXT, C_MUTED, &lv_font_montserrat_12, 151, 208, 18);
+    if (t) s_now_lyric_timer = lv_timer_create(now_lyric_tick, NOW_LYRIC_REFRESH_MS, NULL);
     now_update(a);
+    if (s_now_lyric_timer) now_lyric_tick(s_now_lyric_timer);
 }
 
 static void render_body(const app_state_t *a)

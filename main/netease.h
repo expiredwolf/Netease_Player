@@ -64,6 +64,8 @@ esp_err_t ne_get_song_url(int64_t song_id, const char *level, ne_song_url_t *out
 esp_err_t ne_request_song_url(int64_t song_id, int quality, ne_song_url_t *out,
                              http_cancel_cb_t cancel, void *cancel_user);
 esp_err_t ne_fetch_lyric(int64_t song_id, ne_lyric_t *out);
+esp_err_t ne_fetch_lyric_cancelable(int64_t song_id, ne_lyric_t *out,
+                                  http_cancel_cb_t cancel, void *cancel_user);
 void ne_lyric_free(ne_lyric_t *lyric);
 esp_err_t ne_like_song(int64_t song_id, bool like);
 esp_err_t ne_fetch_liked_ids(int64_t uid, int64_t **ids, int *count);

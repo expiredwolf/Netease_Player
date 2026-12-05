@@ -4,6 +4,7 @@
 #include "netease.h"
 #include "netease_login.h"
 #include "cover_cache.h"
+#include "lyrics.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
 
@@ -23,6 +24,8 @@ typedef enum {
     NET_LOGIN_QR_START,
     NET_LOGIN_QR_POLL,
     NET_LOGIN_COOKIE,
+    NET_PRELOAD_SONG,
+    NET_PRELOAD_METADATA,
 } net_req_type_t;
 
 typedef struct {
@@ -31,7 +34,9 @@ typedef struct {
     uint32_t cookie_generation;
     int64_t id;
     int limit;
+    int quality;
     bool like;
+    bool preload;
     char keyword[64];
     char title[80];
     union {
@@ -42,6 +47,7 @@ typedef struct {
     };
     uint32_t player_request;
     uint32_t card_generation;
+    uint32_t duration_ms;
 } net_req_t;
 
 typedef struct {
@@ -54,14 +60,15 @@ typedef struct {
     int count;
     int total;
     bool like;
+    bool preload;
+    bool local_ready;
     char title[80];
     ne_track_t *tracks;
     ne_playlist_t *playlists;
     ne_account_t account;
     int64_t *liked;
-    ne_lyric_t lyrics;
+    lyric_sheet_t *lyrics;
     cover_image_t cover;
-    char *local_lyrics;
     uint32_t card_generation;
     int login_code;
     char login_key[NE_QR_KEY_SIZE];
